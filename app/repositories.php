@@ -412,7 +412,14 @@ function get_post_comments(int $postId): array
     return $stmt->fetchAll();
 }
 
-function list_posts(array $filters, string $scope, int $currentUserId, bool $includeDeleted = false, int $limit = 0, int $offset = 0): array
+/**
+ * 列表查询。
+ *
+ * $cursor 用于「加载更多」的游标分页：传上一页最后一条的 ['updated_at' => ..., 'id' => ...]，
+ * 就按 (updated_at, id) 继续往后取。相比 OFFSET 分页，即使列表顶部新增/被编辑过记录
+ * （updated_at 变化导致顺序变化），也不会重复或漏掉记录。
+ */
+function list_posts(array $filters, string $scope, int $currentUserId, bool $includeDeleted = false, int $limit = 0, int $offset = 0, array $cursor = []): array
 {
     $conditions = [];
     $params = [];
@@ -420,6 +427,12 @@ function list_posts(array $filters, string $scope, int $currentUserId, bool $inc
     if ($scope === 'mine') {
         $conditions[] = 'p.author_id = :author_scope_id';
         $params['author_scope_id'] = $currentUserId;
+    }
+
+    if (!empty($cursor['updated_at']) && !empty($cursor['id'])) {
+        $conditions[] = '(p.updated_at < :cursor_updated_at OR (p.updated_at = :cursor_updated_at AND p.id < :cursor_id))';
+        $params['cursor_updated_at'] = (string) $cursor['updated_at'];
+        $params['cursor_id'] = (int) $cursor['id'];
     }
 
     if ($includeDeleted) {

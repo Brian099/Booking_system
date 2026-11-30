@@ -687,6 +687,14 @@ function render_footer(): void
             params.set('source', source);
             params.set('page', String(page));
 
+            // 用最后一条记录作为游标，避免翻页过程中顶部有新增/编辑导致重复
+            var loadedCards = stream.querySelectorAll('.memo-card');
+            var lastCard = loadedCards.length ? loadedCards[loadedCards.length - 1] : null;
+            if (lastCard && lastCard.dataset.updatedAt && lastCard.dataset.postId) {
+                params.set('after_updated_at', lastCard.dataset.updatedAt);
+                params.set('after_id', lastCard.dataset.postId);
+            }
+
             btn.dataset.loading = '1';
             btn.disabled = true;
             var originalText = btn.textContent;
@@ -698,7 +706,20 @@ function render_footer(): void
             })
                 .then(function (res) { return res.json(); })
                 .then(function (data) {
-                    if (data.html) stream.insertAdjacentHTML('beforeend', data.html);
+                    if (data.html) {
+                        // 追加时按 post id 去重，已存在的卡片（含回收站的恢复按钮组）直接跳过
+                        var temp = document.createElement('div');
+                        temp.innerHTML = data.html;
+                        Array.prototype.slice.call(temp.children).forEach(function (node) {
+                            var card = node.classList && node.classList.contains('memo-card')
+                                ? node
+                                : (node.querySelector ? node.querySelector('.memo-card') : null);
+                            if (card && card.id && document.getElementById(card.id)) {
+                                return;
+                            }
+                            stream.appendChild(node);
+                        });
+                    }
                     if (data.has_more) {
                         btn.dataset.page = String(page + 1);
                         btn.dataset.loading = '';
@@ -840,7 +861,7 @@ function render_post_card(array $post, array $user): void
     }
     $postTagIds = array_map(static function ($t) { return (int) $t['id']; }, $post['tags'] ?? []);
     ?>
-    <article class="memo-card" id="memo-card-<?= (int) $post['id'] ?>">
+    <article class="memo-card" id="memo-card-<?= (int) $post['id'] ?>" data-post-id="<?= (int) $post['id'] ?>" data-updated-at="<?= h($post['updated_at']) ?>">
         <div class="memo-card-header">
             <div class="memo-header-top-row">
                 <div class="memo-author-box">
@@ -1514,7 +1535,17 @@ if ($route === 'posts-more') {
 
     $filters = post_filters_from_request();
     $pageSize = 20;
+
+    // 游标分页：带上上一页最后一条的 (updated_at, id)，避免列表顶部有新增/编辑时出现重复
+    $cursor = [];
+    $afterUpdatedAt = (string) ($_GET['after_updated_at'] ?? '');
+    $afterId = (int) ($_GET['after_id'] ?? 0);
+    if ($afterId > 0 && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $afterUpdatedAt)) {
+        $cursor = ['updated_at' => $afterUpdatedAt, 'id' => $afterId];
+    }
+
     $page = max(2, (int) ($_GET['page'] ?? 2));
+    $offset = $cursor ? 0 : ($page - 1) * $pageSize;
 
     $posts = list_posts(
         $filters,
@@ -1522,7 +1553,8 @@ if ($route === 'posts-more') {
         (int) $user['id'],
         $source === 'recycle-bin',
         $pageSize + 1,
-        ($page - 1) * $pageSize
+        $offset,
+        $cursor
     );
     $hasMore = count($posts) > $pageSize;
     if ($hasMore) {
