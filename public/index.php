@@ -135,6 +135,14 @@ function render_memos_sidebar(?array $user, array $queryParams): void
                 <a class="nav-item <?= ($activeRoute === 'recycle-bin' && !$isPendingSelected) ? 'active' : '' ?>" href="/?route=recycle-bin">
                     <span class="icon">🗑️</span> 回收站
                 </a>
+                <a class="nav-item <?= $activeRoute === 'freight' ? 'active' : '' ?>" href="/?route=freight">
+                    <span class="icon">🚚</span> 运费录入
+                </a>
+                <?php if ($isAdminViewer): ?>
+                    <a class="nav-item <?= in_array($activeRoute, ['freight-report'], true) ? 'active' : '' ?>" href="/?route=freight-report">
+                        <span class="icon">📊</span> 运费报表
+                    </a>
+                <?php endif; ?>
             </nav>
 
             <!-- 标签区 -->
@@ -198,6 +206,7 @@ function render_header(string $title, ?array $user = null): void
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title><?= h(page_title($title)) ?></title>
+        <meta name="csrf-token" content="<?= h(csrf_token()) ?>">
         <link rel="stylesheet" href="/assets/app.css">
     </head>
     <body>
@@ -289,6 +298,99 @@ function render_footer(): void
             });
         }
         initToastAutoDismiss();
+
+        // 产品单价 / 数量：管理员输入即保存（元素动态追加，用事件委托）
+        (function () {
+            var timers = {};
+            var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+            var token = csrfMeta ? csrfMeta.getAttribute('content') : '';
+
+            function saveProductRow(row) {
+                var priceInput = row.querySelector('input[data-field="unit_price"]');
+                var qtyInput = row.querySelector('input[data-field="quantity"]');
+                if (!priceInput || !qtyInput) {
+                    return;
+                }
+
+                var table = row.closest('.product-table');
+                var postId = table ? table.getAttribute('data-post-id') : '';
+
+                var fd = new FormData();
+                fd.append('_token', token);
+                fd.append('product_id', row.getAttribute('data-product-id'));
+                fd.append('unit_price', priceInput.value === '' ? '0' : priceInput.value);
+                fd.append('quantity', qtyInput.value === '' ? '0' : qtyInput.value);
+
+                fetch('/?route=product-update', {
+                    method: 'POST',
+                    headers: {
+                        'Accept': 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    },
+                    body: fd
+                })
+                .then(function (resp) { return resp.json(); })
+                .then(function (data) {
+                    if (!data.success) {
+                        alert(data.message || '保存失败');
+                        return;
+                    }
+
+                    var subtotalEl = row.querySelector('.product-subtotal');
+                    if (subtotalEl) {
+                        subtotalEl.textContent = '¥' + data.subtotal;
+                    }
+
+                    var card = postId ? document.getElementById('memo-card-' + postId) : null;
+                    if (!card) {
+                        return;
+                    }
+                    var totalEl = card.querySelector('.product-total');
+                    if (totalEl) {
+                        totalEl.textContent = '¥' + data.total;
+                    }
+                    var profitEl = card.querySelector('.memo-profit-value');
+                    if (profitEl) {
+                        profitEl.textContent = '¥' + data.profit;
+                    }
+                    var profitBox = card.querySelector('.memo-profit');
+                    if (profitBox) {
+                        profitBox.classList.toggle('negative', !!data.profit_negative);
+                    }
+                })
+                .catch(function () {
+                    alert('保存失败，请重试');
+                });
+            }
+
+            function scheduleSave(input, delay) {
+                var row = input.closest('tr');
+                if (!row) {
+                    return;
+                }
+                var id = row.getAttribute('data-product-id');
+                clearTimeout(timers[id]);
+                if (delay > 0) {
+                    timers[id] = setTimeout(function () { saveProductRow(row); }, delay);
+                } else {
+                    saveProductRow(row);
+                }
+            }
+
+            document.addEventListener('input', function (event) {
+                var input = event.target;
+                if (input.classList && input.classList.contains('product-input')) {
+                    scheduleSave(input, 700);
+                }
+            });
+
+            document.addEventListener('change', function (event) {
+                var input = event.target;
+                if (input.classList && input.classList.contains('product-input')) {
+                    scheduleSave(input, 0);
+                }
+            });
+        })();
 
         window.showToast = function (message, type, duration) {
             type = type || 'success';
@@ -450,20 +552,12 @@ function render_footer(): void
             });
         }
 
-        // 初始化主页发帖框粘贴与预览
+        // 初始化主页发帖框粘贴与预览（粘贴到产品/备注输入框即可上传截图）
         initPasteAndUpload({
-            textareaId: 'quick-content-input',
+            textareaId: 'product-lines-input',
             fileInputId: 'quick-image-input',
             previewBoxId: 'quick-image-preview-box',
             statusId: 'quick-image-status'
-        });
-
-        // 初始化编辑页面粘贴与预览
-        initPasteAndUpload({
-            textareaId: 'edit-content-input',
-            fileInputId: 'edit-images-input',
-            previewBoxId: 'edit-image-preview-box',
-            statusId: 'edit-images-input-status'
         });
 
         // 标签下拉框切换 (创建框)
@@ -592,7 +686,16 @@ function render_footer(): void
                         row.className = 'card-comment-row';
                         row.id = 'comment-row-' + data.comment.id;
                         row.innerHTML = `
-                            <input type="checkbox" class="card-comment-checkbox" onchange="toggleCommentStatusAsync(${data.comment.id})">
+                            <div class="card-comment-flags">
+                                <label class="flag-box" title="已订货">
+                                    <input type="checkbox" class="card-comment-checkbox" data-field="ordered" onchange="toggleCommentStatusAsync(${data.comment.id}, 'ordered')">
+                                    <span>订</span>
+                                </label>
+                                <label class="flag-box" title="已取货">
+                                    <input type="checkbox" class="card-comment-checkbox" data-field="picked" onchange="toggleCommentStatusAsync(${data.comment.id}, 'picked')">
+                                    <span>取</span>
+                                </label>
+                            </div>
                             <span class="card-comment-text">${data.comment.content.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</span>
                         `;
                         list.appendChild(row);
@@ -617,10 +720,11 @@ function render_footer(): void
         }
 
         // 切换注释完成状态
-        async function toggleCommentStatusAsync(commentId) {
+        async function toggleCommentStatusAsync(commentId, field) {
             const formData = new FormData();
             formData.append('_token', '<?= h(csrf_token()) ?>');
             formData.append('comment_id', commentId);
+            formData.append('field', field || 'picked');
 
             try {
                 const response = await fetch('/?route=comment-toggle', {
@@ -635,12 +739,15 @@ function render_footer(): void
                 if (data.success) {
                     const row = document.getElementById('comment-row-' + commentId);
                     if (row) {
-                        if (data.is_done === 1) {
-                            row.classList.add('is-done');
-                        } else {
-                            row.classList.remove('is-done');
-                        }
+                        const orderedBox = row.querySelector('input[data-field="ordered"]');
+                        const pickedBox = row.querySelector('input[data-field="picked"]');
+                        if (orderedBox) orderedBox.checked = data.is_ordered === 1;
+                        if (pickedBox) pickedBox.checked = data.is_picked === 1;
+                        row.classList.toggle('is-ordered', data.is_ordered === 1);
+                        row.classList.toggle('is-done', data.is_picked === 1);
                     }
+                } else if (data.message) {
+                    alert(data.message);
                 }
             } catch (err) {
                 console.error('切换注释状态失败', err);
@@ -866,6 +973,7 @@ function render_post_card(array $post, array $user): void
             <div class="memo-header-top-row">
                 <div class="memo-author-box">
                     <a class="author-tag" href="/?route=posts&author_id=<?= (int) $post['author_id'] ?>" title="筛选 <?= h($post['author_name']) ?> 的记录"><?= h($post['author_name']) ?></a>
+                    <span class="memo-time-text"><?= h(date('m月d日 H:i', strtotime($post['created_at']))) ?></span>
                 </div>
                 <div class="memo-header-ops">
                     <a class="memo-op-btn" href="/?route=post-view&id=<?= (int) $post['id'] ?>" title="详情">💬 <?= (int) ($post['comment_count'] ?? 0) ?></a>
@@ -878,16 +986,95 @@ function render_post_card(array $post, array $user): void
                         </form>
                     <?php endif; ?>
                 </div>
-            </div>        
-            <hr>
-            <div class="memo-header-sub-row">
-                <span class="memo-time-text"><?= h(date('m月d日 H:i', strtotime($post['created_at']))) ?></span>
-                <span class="memo-ship-badge">📅 期望发货: <?= h($post['expected_ship_date']) ?></span>
             </div>
+            <hr>
         </div>
 
 
-        <div class="memo-content"><?= nl2br(h($post['content'])) ?></div>
+        <?php
+        $cardProducts = $post['products'] ?? [];
+        $cardProductsTotal = 0.0;
+        foreach ($cardProducts as $cardProduct) {
+            $cardProductsTotal += (float) $cardProduct['unit_price'] * (float) $cardProduct['quantity'];
+        }
+        $cardReceived = (float) ($post['received_amount'] ?? 0);
+        $cardFreightRow = $post['freight'] ?? null;
+        $cardFreight = $cardFreightRow ? (float) $cardFreightRow['fee'] : 0.0;
+        // 利润 = 实收金额 − 产品成本合计 − 运费（运费按运单号自动关联运费表）
+        $cardProfit = $cardReceived - $cardProductsTotal - $cardFreight;
+        ?>
+
+        <?php if (!$cardProducts && trim((string) $post['content']) !== ''): ?>
+            <?php /* 老数据（没有产品明细）仍显示原正文；新记录直接显示产品表 */ ?>
+            <div class="memo-content"><?= nl2br(h($post['content'])) ?></div>
+        <?php endif; ?>
+        <div class="memo-order-meta">
+            <span class="order-meta-item">订单号：<strong><?= ($post['order_no'] ?? '') !== '' && $post['order_no'] !== null ? h($post['order_no']) : '—' ?></strong></span>
+            <span class="order-meta-item">运单号：<strong><?= ($post['waybill_no'] ?? '') !== '' && $post['waybill_no'] !== null ? h($post['waybill_no']) : '—' ?></strong></span>
+            <span class="order-meta-item">实收金额：<strong class="memo-amount-value">¥<?= number_format($cardReceived, 2) ?></strong></span>
+            <span class="order-meta-item memo-freight" title="<?= $cardFreightRow ? h('运费表：' . ($cardFreightRow['carrier'] ?: '未知') . ' / ' . $cardFreightRow['track_no']) : '运单号未匹配到运费记录' ?>">运费：<strong class="memo-freight-value"><?= $cardFreightRow ? '¥' . number_format($cardFreight, 2) : '—' ?></strong></span>
+            <span class="order-meta-item memo-profit <?= $cardProfit < 0 ? 'negative' : '' ?>">利润：<strong class="memo-profit-value">¥<?= number_format($cardProfit, 2) ?></strong></span>
+        </div>
+
+        <?php if ($cardProducts): ?>
+            <div class="product-table-wrap">
+                <table class="product-table" data-post-id="<?= (int) $post['id'] ?>">
+                    <thead>
+                    <tr>
+                        <th class="product-col-name">产品</th>
+                        <th class="product-col-num">单价</th>
+                        <th class="product-col-num">数量</th>
+                        <th class="product-col-num">小计</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    <?php foreach ($cardProducts as $cardProduct): ?>
+                        <?php
+                        $cardSubtotal = (float) $cardProduct['unit_price'] * (float) $cardProduct['quantity'];
+                        // 单价 / 数量为 0 时输入框留空，方便管理员直接输入
+                        $cardPriceValue = (float) $cardProduct['unit_price'] > 0 ? number_format((float) $cardProduct['unit_price'], 2, '.', '') : '';
+                        $cardQtyValue = (float) $cardProduct['quantity'] > 0 ? number_format((float) $cardProduct['quantity'], 2, '.', '') : '';
+                        ?>
+                        <tr data-product-id="<?= (int) $cardProduct['id'] ?>">
+                            <td class="product-name"><?= h($cardProduct['name']) ?></td>
+                            <td class="product-col-num">
+                                <?php if (is_admin()): ?>
+                                    <input type="number" class="product-input" data-field="unit_price" step="0.01" min="0"
+                                           value="<?= h($cardPriceValue) ?>" placeholder="—"
+                                           title="单价（输入即保存）">
+                                <?php else: ?>
+                                    <?= number_format((float) $cardProduct['unit_price'], 2) ?>
+                                <?php endif; ?>
+                            </td>
+                            <td class="product-col-num">
+                                <?php if (is_admin()): ?>
+                                    <input type="number" class="product-input" data-field="quantity" step="0.01" min="0"
+                                           value="<?= h($cardQtyValue) ?>" placeholder="—"
+                                           title="数量（输入即保存）">
+                                <?php else: ?>
+                                    <?= number_format((float) $cardProduct['quantity'], 2) ?>
+                                <?php endif; ?>
+                            </td>
+                            <td class="product-col-num product-subtotal">¥<?= number_format($cardSubtotal, 2) ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                    <tfoot>
+                    <tr>
+                        <td colspan="3" class="product-total-label">合计</td>
+                        <td class="product-col-num product-total">¥<?= number_format($cardProductsTotal, 2) ?></td>
+                    </tr>
+                    </tfoot>
+                </table>
+            </div>
+        <?php endif; ?>
+
+        <?php if (($post['notes'] ?? '') !== '' && $post['notes'] !== null): ?>
+            <div class="memo-notes">
+                <span class="memo-notes-label">备注</span>
+                <span class="memo-notes-text"><?= nl2br(h($post['notes'])) ?></span>
+            </div>
+        <?php endif; ?>
 
         <?php if (!empty($post['images'])): ?>
             <div class="memo-attachments-box">
@@ -953,11 +1140,29 @@ function render_post_card(array $post, array $user): void
         ?>
         <div class="card-comment-list" id="card-comment-list-<?= (int) $post['id'] ?>" style="<?= empty($comments) ? 'display:none;' : '' ?>">
             <?php foreach ($comments as $cmt): ?>
-                <div class="card-comment-row <?= (int) $cmt['is_done'] === 1 ? 'is-done' : '' ?>" id="comment-row-<?= (int) $cmt['id'] ?>">
-                    <input type="checkbox"
-                           class="card-comment-checkbox"
-                           <?= (int) $cmt['is_done'] === 1 ? 'checked' : '' ?>
-                           onchange="toggleCommentStatusAsync(<?= (int) $cmt['id'] ?>)">
+                <?php
+                $cmtOrdered = (int) ($cmt['is_ordered'] ?? 0) === 1;
+                $cmtPicked = (int) ($cmt['is_picked'] ?? ($cmt['is_done'] ?? 0)) === 1;
+                ?>
+                <div class="card-comment-row <?= $cmtPicked ? 'is-done' : '' ?> <?= $cmtOrdered ? 'is-ordered' : '' ?>" id="comment-row-<?= (int) $cmt['id'] ?>">
+                    <div class="card-comment-flags">
+                        <label class="flag-box" title="已订货">
+                            <input type="checkbox"
+                                   class="card-comment-checkbox"
+                                   data-field="ordered"
+                                   <?= $cmtOrdered ? 'checked' : '' ?>
+                                   onchange="toggleCommentStatusAsync(<?= (int) $cmt['id'] ?>, 'ordered')">
+                            <span>订</span>
+                        </label>
+                        <label class="flag-box" title="已取货">
+                            <input type="checkbox"
+                                   class="card-comment-checkbox"
+                                   data-field="picked"
+                                   <?= $cmtPicked ? 'checked' : '' ?>
+                                   onchange="toggleCommentStatusAsync(<?= (int) $cmt['id'] ?>, 'picked')">
+                            <span>取</span>
+                        </label>
+                    </div>
                     <span class="card-comment-text"><?= h($cmt['content']) ?></span>
                 </div>
             <?php endforeach; ?>
@@ -1003,7 +1208,6 @@ function post_filters_from_request(): array
         'date_from' => (string) ($_GET['date_from'] ?? ''),
         'date_to' => (string) ($_GET['date_to'] ?? ''),
         'tag_id' => (string) ($_GET['tag_id'] ?? ''),
-        'expected_ship_date' => (string) ($_GET['expected_ship_date'] ?? ''),
     ];
 }
 
@@ -1250,18 +1454,32 @@ if ($route === 'post-store' && is_post_request()) {
     $user = require_login();
     verify_csrf();
 
-    $content = trim((string) ($_POST['content'] ?? ''));
-    $expectedShipDate = (string) ($_POST['expected_ship_date'] ?? today());
+    $orderNo = trim((string) ($_POST['order_no'] ?? ''));
+    $waybillNo = trim((string) ($_POST['waybill_no'] ?? ''));
+    $rawReceivedAmount = trim((string) ($_POST['received_amount'] ?? ''));
+    $parsedProductLines = parse_product_lines((string) ($_POST['product_lines'] ?? ''));
+    $products = $parsedProductLines['products'];
+    $notes = $parsedProductLines['notes'];
     $tagIds = array_map('intval', $_POST['tag_ids'] ?? []);
 
+    // 订单号 / 运单号可选，实收金额必填
+    if ($rawReceivedAmount === '' || !is_numeric($rawReceivedAmount)) {
+        flash('error', '请填写实收金额');
+        redirect('/?route=posts');
+    }
+    $receivedAmount = (float) $rawReceivedAmount;
+
+    // 卡片上不再单独显示正文：正文由产品名（或备注）自动生成，仅用于搜索与推送
+    $content = $products ? implode('、', array_column($products, 'name')) : $notes;
+
     if ($content === '') {
-        flash('error', '订货内容不能为空');
+        flash('error', '请至少输入一款产品或备注');
         redirect('/?route=posts');
     }
 
     try {
         $images = store_uploaded_images($_FILES['images'] ?? []);
-        $postId = create_post((int) $user['id'], $content, $expectedShipDate, $images);
+        $postId = create_post((int) $user['id'], $content, $orderNo, $waybillNo, $receivedAmount, $notes, $products, $images);
         replace_post_tags($postId, $tagIds, (int) $user['id']);
         flash('success', '订货记录已发布');
         redirect_then('/?route=posts', static function () use ($postId): void {
@@ -1284,18 +1502,23 @@ if ($route === 'post-update' && is_post_request()) {
         redirect('/?route=posts');
     }
 
-    $content = trim((string) ($_POST['content'] ?? ''));
-    $expectedShipDate = (string) ($_POST['expected_ship_date'] ?? today());
+    // 正文由产品/备注生成，编辑时不再修改，保持原值
+    $content = (string) ($post['content'] ?? '');
+    $orderNo = trim((string) ($_POST['order_no'] ?? ''));
+    $waybillNo = trim((string) ($_POST['waybill_no'] ?? ''));
+    $rawReceivedAmount = trim((string) ($_POST['received_amount'] ?? ''));
+    $notes = trim((string) ($_POST['notes'] ?? ''));
     $removeImageIds = array_map('intval', $_POST['remove_image_ids'] ?? []);
 
-    if ($content === '') {
-        flash('error', '订货内容不能为空');
+    if ($rawReceivedAmount === '' || !is_numeric($rawReceivedAmount)) {
+        flash('error', '请填写实收金额');
         redirect('/?route=post-edit&id=' . $postId);
     }
+    $receivedAmount = (float) $rawReceivedAmount;
 
     try {
         $newImages = store_uploaded_images($_FILES['images'] ?? []);
-        update_post_record($postId, $content, $expectedShipDate, $newImages, $removeImageIds);
+        update_post_record($postId, $content, $orderNo, $waybillNo, $receivedAmount, $notes, $newImages, $removeImageIds);
         flash('success', '订货记录已更新');
         redirect_then('/?route=post-view&id=' . $postId, static function () use ($postId): void {
             dispatch_post_webhook('post.updated', $postId);
@@ -1330,6 +1553,50 @@ if ($route === 'post-restore' && is_post_request()) {
     restore_post((int) ($_POST['id'] ?? 0));
     flash('success', '订货记录已恢复');
     redirect('/?route=recycle-bin');
+}
+
+// 管理员修改产品单价 / 数量（输入即保存）
+if ($route === 'product-update' && is_post_request()) {
+    require_admin();
+    verify_csrf();
+
+    $productId = (int) ($_POST['product_id'] ?? 0);
+    $unitPrice = (float) ($_POST['unit_price'] ?? 0);
+    $quantity = (float) ($_POST['quantity'] ?? 0);
+
+    $stmt = db()->prepare('SELECT * FROM post_products WHERE id = :id LIMIT 1');
+    $stmt->execute(['id' => $productId]);
+    $product = $stmt->fetch();
+
+    header('Content-Type: application/json; charset=utf-8');
+    if (!$product) {
+        echo json_encode(['success' => false, 'message' => '产品不存在']);
+        exit;
+    }
+
+    update_product_values($productId, $unitPrice, $quantity);
+
+    $postId = (int) $product['post_id'];
+    $total = 0.0;
+    foreach (get_post_products($postId) as $row) {
+        $total += (float) $row['unit_price'] * (float) $row['quantity'];
+    }
+    $post = find_post_by_id($postId);
+    $received = (float) ($post['received_amount'] ?? 0);
+    $freightRow = find_freight_by_track_no((string) ($post['waybill_no'] ?? ''));
+    $freight = $freightRow ? (float) $freightRow['fee'] : 0.0;
+    $profit = $received - $total - $freight;
+
+    echo json_encode([
+        'success' => true,
+        'product_id' => $productId,
+        'subtotal' => number_format(max(0, $unitPrice) * max(0, $quantity), 2),
+        'total' => number_format($total, 2),
+        'freight' => number_format($freight, 2),
+        'profit' => number_format($profit, 2),
+        'profit_negative' => $profit < 0,
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
 }
 
 if ($route === 'post-tags' && is_post_request()) {
@@ -1389,6 +1656,8 @@ if ($route === 'comment-add' && is_post_request()) {
                 'content' => $content,
                 'user_name' => $user['display_name'],
                 'is_done' => 0,
+                'is_ordered' => 0,
+                'is_picked' => 0,
                 'created_at' => date('m-d H:i')
             ],
             'comments' => get_post_comments($postId),
@@ -1408,6 +1677,7 @@ if ($route === 'comment-toggle' && is_post_request()) {
     verify_csrf();
 
     $commentId = (int) ($_POST['comment_id'] ?? 0);
+    $field = ($_POST['field'] ?? 'picked') === 'ordered' ? 'ordered' : 'picked';
     $returnRoute = (string) ($_POST['return_route'] ?? 'pending-comments');
     $returnStatus = ($_POST['return_status'] ?? '') === 'done' ? 'done' : '';
     $comment = find_comment_by_id($commentId);
@@ -1422,14 +1692,31 @@ if ($route === 'comment-toggle' && is_post_request()) {
         redirect('/?route=' . $returnRoute . ($returnStatus === 'done' ? '&status=done' : ''));
     }
 
-    toggle_comment_done($commentId);
+    // 「订」与「取」两个独立状态：取消「订」会同时取消「取」；勾「取」自动视为已「订」
+    $isOrdered = (int) ($comment['is_ordered'] ?? 0);
+    $isPicked = (int) ($comment['is_picked'] ?? ($comment['is_done'] ?? 0));
+
+    if ($field === 'ordered') {
+        $isOrdered = $isOrdered === 1 ? 0 : 1;
+        if ($isOrdered === 0) {
+            $isPicked = 0;
+        }
+    } else {
+        $isPicked = $isPicked === 1 ? 0 : 1;
+        if ($isPicked === 1) {
+            $isOrdered = 1;
+        }
+    }
+
+    set_comment_flags($commentId, $isOrdered, $isPicked);
 
     if (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) || (isset($_SERVER['HTTP_ACCEPT']) && strpos($_SERVER['HTTP_ACCEPT'], 'application/json') !== false)) {
-        $updatedComment = find_comment_by_id($commentId);
         header('Content-Type: application/json');
         echo json_encode([
             'success' => true,
-            'is_done' => (int) $updatedComment['is_done'],
+            'is_ordered' => $isOrdered,
+            'is_picked' => $isPicked,
+            'is_done' => $isPicked,
             'comment_id' => $commentId
         ]);
         exit;
@@ -1624,12 +1911,38 @@ if ($route === 'posts' || $route === 'my-posts' || $route === 'recycle-bin') {
         </div>
     <?php endif; ?>
 
-    <!-- 顶部极速创建卡片 (此刻的想法... 仿 Memos 风格) -->
+    <!-- 顶部极速创建卡片 (仿 Memos 风格) -->
     <?php if ($route !== 'recycle-bin'): ?>
         <div class="memo-editor-card">
             <form method="post" action="/?route=post-store" enctype="multipart/form-data" onsubmit="return guardDoubleSubmit(event)">
                 <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
-                <textarea id="quick-content-input" name="content" class="memo-textarea" placeholder="此刻的想法... 输入订货型号、数量、规格（支持 Ctrl+V 粘贴截图）" required></textarea>
+
+                <div class="memo-editor-body">
+                    <!-- 订单信息 -->
+                    <div class="order-meta-grid">
+                        <label class="order-meta-field">
+                            <span class="order-meta-label">订单号</span>
+                            <input type="text" name="order_no" class="form-control" placeholder="选填">
+                        </label>
+                        <label class="order-meta-field">
+                            <span class="order-meta-label">运单号</span>
+                            <input type="text" name="waybill_no" class="form-control" placeholder="选填">
+                        </label>
+                        <label class="order-meta-field">
+                            <span class="order-meta-label">实收金额 <em class="required-mark">*</em></span>
+                            <input type="number" name="received_amount" step="0.01" min="0" class="form-control" placeholder="0.00" required>
+                        </label>
+                    </div>
+
+                    <!-- 产品明细：一个输入框，每行前面自动标记「产品N / 备注」 -->
+                    <div class="product-lines">
+                        <div class="product-line-labels" id="product-line-labels" aria-hidden="true">
+                            <span class="product-line-label">产品1</span>
+                        </div>
+                        <textarea id="product-lines-input" name="product_lines" class="product-lines-input" rows="1"
+                                  placeholder="每行一款产品；空一行之后的文字算备注（回车加一行）" autocomplete="off"></textarea>
+                    </div>
+                </div>
 
                 <!-- 待上传图片缩略图实时预览栏 -->
                 <div class="memo-upload-previews" id="quick-image-preview-box" style="display: none;"></div>
@@ -1642,10 +1955,6 @@ if ($route === 'posts' || $route === 'my-posts' || $route === 'recycle-bin') {
                             <input type="file" id="quick-image-input" name="images[]" multiple accept="image/*" style="display: none;">
                         </label>
                         <span id="quick-image-status" style="font-size: 12px; color: var(--primary);"></span>
-
-                        <!-- 期望发货期 -->
-                        <span style="font-size: 12px; color: var(--text-muted); margin-left: 4px;">发货期:</span>
-                        <input type="date" name="expected_ship_date" class="tool-input-date" value="<?= h(today()) ?>" title="期望发货期" required>
 
                         <!-- 标签选择下拉 -->
                         <div class="tag-select-container">
@@ -1671,6 +1980,65 @@ if ($route === 'posts' || $route === 'my-posts' || $route === 'recycle-bin') {
                 </div>
             </form>
         </div>
+        <script>
+            // 产品明细：单输入框 + 每行行首标签（产品1、产品2…；空行之后是备注）
+            (function () {
+                var input = document.getElementById('product-lines-input');
+                var labelBox = document.getElementById('product-line-labels');
+                if (!input || !labelBox) {
+                    return;
+                }
+
+                function syncHeight() {
+                    input.style.height = 'auto';
+                    input.style.height = Math.max(input.scrollHeight, 30) + 'px';
+                }
+
+                function refresh() {
+                    var value = input.value;
+                    var lines = value.split('\n');
+                    var blankIndex = -1;
+                    // 空输入时默认就是「产品1」，不把第一行当成隔行
+                    if (value !== '') {
+                        for (var i = 0; i < lines.length; i++) {
+                            if (lines[i].trim() === '') {
+                                blankIndex = i;
+                                break;
+                            }
+                        }
+                    }
+
+                    var html = '';
+                    var productIndex = 0;
+                    for (var j = 0; j < lines.length; j++) {
+                        var label = '';
+                        var cls = 'product-line-label';
+                        if (blankIndex === -1 || j < blankIndex) {
+                            productIndex++;
+                            label = '产品' + productIndex;
+                        } else if (j === blankIndex) {
+                            label = '—';
+                            cls += ' is-separator';
+                        } else {
+                            label = '备注';
+                            cls += ' is-note';
+                        }
+                        html += '<span class="' + cls + '">' + label + '</span>';
+                    }
+                    labelBox.innerHTML = html;
+                    syncHeight();
+                }
+
+                input.addEventListener('input', refresh);
+                input.addEventListener('keydown', function (event) {
+                    if (event.key === 'Enter') {
+                        // 交给浏览器插入换行，再刷新标签
+                        setTimeout(refresh, 0);
+                    }
+                });
+                refresh();
+            })();
+        </script>
     <?php endif; ?>
 
     <!-- 记录流 -->
@@ -1716,14 +2084,24 @@ if ($route === 'post-edit') {
             <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
             <input type="hidden" name="id" value="<?= (int) $post['id'] ?>">
 
-            <div class="form-group">
-                <label>订货内容</label>
-                <textarea id="edit-content-input" name="content" class="form-control" rows="8" required><?= h($post['content']) ?></textarea>
+            <div class="order-meta-grid">
+                <label class="order-meta-field">
+                    <span class="order-meta-label">订单号</span>
+                    <input type="text" name="order_no" class="form-control" value="<?= h((string) ($post['order_no'] ?? '')) ?>" placeholder="选填">
+                </label>
+                <label class="order-meta-field">
+                    <span class="order-meta-label">运单号</span>
+                    <input type="text" name="waybill_no" class="form-control" value="<?= h((string) ($post['waybill_no'] ?? '')) ?>" placeholder="选填">
+                </label>
+                <label class="order-meta-field">
+                    <span class="order-meta-label">实收金额 <em class="required-mark">*</em></span>
+                    <input type="number" name="received_amount" step="0.01" min="0" class="form-control" value="<?= h((string) ($post['received_amount'] ?? '0')) ?>" required>
+                </label>
             </div>
 
             <div class="form-group">
-                <label>期望发货期</label>
-                <input type="date" name="expected_ship_date" class="form-control" style="max-width: 200px;" value="<?= h($post['expected_ship_date']) ?>" required>
+                <label>备注</label>
+                <textarea name="notes" class="form-control" rows="3" placeholder="选填"><?= h((string) ($post['notes'] ?? '')) ?></textarea>
             </div>
 
             <?php if ($images): ?>
@@ -1777,6 +2155,8 @@ if ($route === 'post-view') {
 
     $post['images'] = get_post_images($postId);
     $post['tags'] = get_post_tags($postId);
+    $post['products'] = get_post_products($postId);
+    $post['freight'] = find_freight_by_track_no((string) ($post['waybill_no'] ?? ''));
     $post['comment_count'] = count_post_comments($postId);
     $comments = get_post_comments($postId);
     $allTags = list_tags();
@@ -1823,13 +2203,33 @@ if ($route === 'post-view') {
                 <div style="text-align: center; color: var(--text-subtle); padding: 12px; font-size: 13px;">暂无注释记录</div>
             <?php else: ?>
                 <?php foreach ($comments as $comment): ?>
-                    <div class="comment-row <?= (int) $comment['is_done'] === 1 ? 'done' : '' ?>">
-                        <form method="post" action="/?route=comment-toggle">
-                            <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
-                            <input type="hidden" name="comment_id" value="<?= (int) $comment['id'] ?>">
-                            <input type="hidden" name="return_route" value="post-view">
-                            <input type="checkbox" onchange="this.form.submit()" <?= (int) $comment['is_done'] === 1 ? 'checked' : '' ?> title="标记完成状态">
-                        </form>
+                    <?php
+                    $commentOrdered = (int) ($comment['is_ordered'] ?? 0) === 1;
+                    $commentPicked = (int) ($comment['is_picked'] ?? ($comment['is_done'] ?? 0)) === 1;
+                    ?>
+                    <div class="comment-row <?= $commentPicked ? 'done' : '' ?> <?= $commentOrdered ? 'is-ordered' : '' ?>">
+                        <div class="comment-flags">
+                            <form method="post" action="/?route=comment-toggle">
+                                <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
+                                <input type="hidden" name="comment_id" value="<?= (int) $comment['id'] ?>">
+                                <input type="hidden" name="return_route" value="post-view">
+                                <input type="hidden" name="field" value="ordered">
+                                <label class="flag-box" title="已订货">
+                                    <input type="checkbox" onchange="this.form.submit()" <?= $commentOrdered ? 'checked' : '' ?>>
+                                    <span>订</span>
+                                </label>
+                            </form>
+                            <form method="post" action="/?route=comment-toggle">
+                                <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
+                                <input type="hidden" name="comment_id" value="<?= (int) $comment['id'] ?>">
+                                <input type="hidden" name="return_route" value="post-view">
+                                <input type="hidden" name="field" value="picked">
+                                <label class="flag-box" title="已取货">
+                                    <input type="checkbox" onchange="this.form.submit()" <?= $commentPicked ? 'checked' : '' ?>>
+                                    <span>取</span>
+                                </label>
+                            </form>
+                        </div>
                         <div class="comment-body">
                             <div><?= nl2br(h($comment['content'])) ?></div>
                         </div>
@@ -1884,21 +2284,44 @@ if ($route === 'pending-comments') {
             <?php endforeach; ?>
         </div>
 
-        <div class="comment-section-box" id="todo-list" style="border-top: none; padding-top: 0;">
+        <div class="comment-section-box" id="todo-list" data-done="<?= $showDone ? '1' : '0' ?>" style="border-top: none; padding-top: 0;">
             <?php if (!$comments): ?>
                 <div class="empty-placeholder"><?= $keyword !== '' ? '没有匹配的标注' : ($showDone ? '暂无已办标注' : '暂无待办标注') ?></div>
             <?php else: ?>
                 <?php foreach ($comments as $comment): ?>
-                    <div class="todo-row <?= $showDone ? 'is-done' : '' ?>">
-                        <form method="post" action="/?route=comment-toggle">
-                            <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
-                            <input type="hidden" name="comment_id" value="<?= (int) $comment['id'] ?>">
-                            <input type="hidden" name="return_route" value="pending-comments">
-                            <?php if ($showDone): ?>
-                                <input type="hidden" name="return_status" value="done">
-                            <?php endif; ?>
-                            <input type="checkbox" onchange="toggleTodoAsync(this)" <?= $showDone ? 'checked' : '' ?> title="<?= $showDone ? '标记为待办' : '标记完成' ?>">
-                        </form>
+                    <?php
+                    $rowOrdered = (int) ($comment['is_ordered'] ?? 0) === 1;
+                    $rowPicked = (int) ($comment['is_picked'] ?? ($comment['is_done'] ?? 0)) === 1;
+                    ?>
+                    <div class="todo-row <?= $rowPicked ? 'is-done' : '' ?> <?= $rowOrdered ? 'is-ordered' : '' ?>">
+                        <div class="todo-flags">
+                            <form method="post" action="/?route=comment-toggle">
+                                <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
+                                <input type="hidden" name="comment_id" value="<?= (int) $comment['id'] ?>">
+                                <input type="hidden" name="return_route" value="pending-comments">
+                                <?php if ($showDone): ?>
+                                    <input type="hidden" name="return_status" value="done">
+                                <?php endif; ?>
+                                <input type="hidden" name="field" value="ordered">
+                                <label class="flag-box" title="已订货">
+                                    <input type="checkbox" data-field="ordered" onchange="toggleTodoAsync(this, 'ordered')" <?= $rowOrdered ? 'checked' : '' ?>>
+                                    <span>订</span>
+                                </label>
+                            </form>
+                            <form method="post" action="/?route=comment-toggle">
+                                <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
+                                <input type="hidden" name="comment_id" value="<?= (int) $comment['id'] ?>">
+                                <input type="hidden" name="return_route" value="pending-comments">
+                                <?php if ($showDone): ?>
+                                    <input type="hidden" name="return_status" value="done">
+                                <?php endif; ?>
+                                <input type="hidden" name="field" value="picked">
+                                <label class="flag-box" title="已取货">
+                                    <input type="checkbox" data-field="picked" onchange="toggleTodoAsync(this, 'picked')" <?= $rowPicked ? 'checked' : '' ?>>
+                                    <span>取</span>
+                                </label>
+                            </form>
+                        </div>
                         <div class="todo-main">
                             <span class="todo-date"><?= h(relative_day_label($comment['created_at'])) ?></span><span class="todo-text" title="<?= h($comment['content']) ?>"><?= h($comment['content']) ?></span>
                         </div>
@@ -2129,8 +2552,8 @@ if ($route === 'pending-comments') {
                 });
             });
 
-            // 勾选完成 / 取消完成：无刷新处理，只移除这一条，保留当前筛选
-            window.toggleTodoAsync = function (checkbox) {
+            // 勾选「订 / 取」：无刷新处理；当这条不再属于当前列表（待办↔已办）时只移除这一条，保留筛选
+            window.toggleTodoAsync = function (checkbox, field) {
                 var row = checkbox.closest ? checkbox.closest('.todo-row') : null;
                 if (!row || row.classList.contains('removing')) {
                     return;
@@ -2145,6 +2568,7 @@ if ($route === 'pending-comments') {
                 var fd = new FormData();
                 fd.append('_token', csrf);
                 fd.append('comment_id', idInput.value);
+                fd.append('field', field === 'ordered' ? 'ordered' : 'picked');
 
                 checkbox.disabled = true;
                 fetch('/?route=comment-toggle', {
@@ -2164,7 +2588,21 @@ if ($route === 'pending-comments') {
                         return;
                     }
 
-                    // 该条已不再属于当前列表（待办→已办 / 已办→待办），本地移除即可
+                    var orderedBox = row.querySelector('input[data-field="ordered"]');
+                    var pickedBox = row.querySelector('input[data-field="picked"]');
+                    if (orderedBox) orderedBox.checked = data.is_ordered === 1;
+                    if (pickedBox) pickedBox.checked = data.is_picked === 1;
+                    row.classList.toggle('is-ordered', data.is_ordered === 1);
+                    row.classList.toggle('is-done', data.is_picked === 1);
+                    checkbox.disabled = false;
+
+                    // 待办页只看未取的，已办页只看已取的；不匹配则从当前列表移除
+                    var showDoneTab = list.getAttribute('data-done') === '1';
+                    var belongsHere = (data.is_picked === 1) === showDoneTab;
+                    if (belongsHere) {
+                        return;
+                    }
+
                     row.classList.add('removing');
                     setTimeout(function () {
                         if (row.parentNode) {
@@ -2194,6 +2632,555 @@ if ($route === 'pending-comments') {
     <?php
     render_footer();
     exit;
+}
+
+// ==================== 运费录入（融合原「运费统计系统」，UI 与原项目一致） ====================
+if ($route === 'freight') {
+    $freightTodayStats = freight_stats(today(), today());
+
+    render_header('运费录入', $user);
+    ?>
+    <div class="freight-app" id="freight-app">
+        <div id="reader"><video></video></div>
+
+        <div id="input-container">
+            <div id="input-row">
+                <input type="text" id="barcodeInput" placeholder="运单，支持扫描或输入" autocomplete="off">
+                <input type="text" id="feeInput" placeholder="运费" readonly inputmode="none">
+            </div>
+            <div id="keypad-area">
+                <div id="fee-keypad">
+                    <button type="button" class="key" data-key="1">1</button>
+                    <button type="button" class="key" data-key="2">2</button>
+                    <button type="button" class="key" data-key="3">3</button>
+                    <button type="button" class="key" data-key="4">4</button>
+                    <button type="button" class="key" data-key="5">5</button>
+                    <button type="button" class="key" data-key="6">6</button>
+                    <button type="button" class="key" data-key="7">7</button>
+                    <button type="button" class="key" data-key="8">8</button>
+                    <button type="button" class="key" data-key="9">9</button>
+                    <button type="button" class="key action" data-action="backspace">删除</button>
+                    <button type="button" class="key" data-key="0">0</button>
+                    <button type="button" class="key action" data-action="clear">清空</button>
+                </div>
+                <div id="today-panel">
+                    <div class="today-title">本日数据</div>
+                    <div class="today-stat"><span>单数</span><b id="todayCount"><?= (int) $freightTodayStats['count'] ?></b></div>
+                    <div class="today-stat"><span>运费</span><b id="todayFee"><?= number_format($freightTodayStats['fee'], 2, '.', '') ?></b></div>
+                </div>
+            </div>
+            <div id="action-row">
+                <button id="sendButton" type="button">上传</button>
+                <button id="nextScanButton" type="button">重新扫描</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/assets/html5-qrcode.min.js"></script>
+    <script>
+        (function () {
+            var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+            var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+            var barcodeInput = document.getElementById('barcodeInput');
+            var feeInput = document.getElementById('feeInput');
+            var sendButton = document.getElementById('sendButton');
+            var nextScanButton = document.getElementById('nextScanButton');
+
+            var html5QrcodeScanner = null;
+            var scannerRunning = false;                 // 摄像头当前是否在运行
+            var scannerStopPromise = Promise.resolve(); // 记录关闭动作，避免关闭未完成就重新启动
+            var scanCompleted = false;                  // 确保上传前只扫描一次
+
+            // 音频对象只创建一次并复用
+            var okSound = new Audio('/assets/ok.mp3');
+            var errorSound = new Audio('/assets/err.mp3');
+
+            function playSound(audio) {
+                try {
+                    audio.currentTime = 0;
+                    audio.play().catch(function () {});
+                } catch (e) {
+                    // 忽略播放失败（如浏览器自动播放策略限制）
+                }
+            }
+
+            // 与原项目一致的居中提示框
+            function showTemporaryAlert(message, backgroundColor, duration) {
+                backgroundColor = backgroundColor || '#4CAF50';
+                duration = duration || 500;
+
+                var alertBox = document.createElement('div');
+                alertBox.style.position = 'fixed';
+                alertBox.style.top = '50%';
+                alertBox.style.left = '50%';
+                alertBox.style.transform = 'translate(-50%, -50%)';
+                alertBox.style.padding = '20px';
+                alertBox.style.color = 'white';
+                alertBox.style.borderRadius = '5px';
+                alertBox.style.boxShadow = '0px 0px 10px rgba(0, 0, 0, 0.1)';
+                alertBox.style.whiteSpace = 'pre-line';
+                alertBox.style.textAlign = 'center';
+                alertBox.style.zIndex = '9999';
+                alertBox.style.backgroundColor = backgroundColor;
+                alertBox.textContent = message;
+                document.body.appendChild(alertBox);
+
+                setTimeout(function () {
+                    if (alertBox.parentNode) {
+                        alertBox.parentNode.removeChild(alertBox);
+                    }
+                }, duration);
+            }
+
+            // 与原项目一致的条码校验规则
+            function isValidBarcode(text) {
+                var upper = text.toUpperCase();
+                var isNum = /^\d+$/.test(text);
+                var len = text.length;
+
+                if (isNum && (len === 15 || len === 12)) {
+                    return true;
+                }
+                if (len === 12 && upper.indexOf('XF') === 0) {
+                    return true;
+                }
+                if (len === 15 && upper.indexOf('SF') === 0) {
+                    return true;
+                }
+                // 韵达常见写法：YD.434176491587502 / YD434176491587502
+                if (/^YD\.?\d{10,}$/.test(upper)) {
+                    return true;
+                }
+                return false;
+            }
+
+            function cameraSupportDiagnosis() {
+                if (!window.isSecureContext) {
+                    return '当前页面不是安全上下文（非 HTTPS 或证书不受信任）';
+                }
+                if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+                    return '浏览器未提供摄像头 API（navigator.mediaDevices 不可用）';
+                }
+                return null;
+            }
+
+            async function startScanner() {
+                await scannerStopPromise;
+                if (scannerRunning) {
+                    clearSnapshot();
+                    return;
+                }
+
+                var problem = cameraSupportDiagnosis();
+                if (problem) {
+                    showTemporaryAlert('无法启动摄像头：' + problem, '#f5b93f', 6000);
+                    return;
+                }
+
+                if (!html5QrcodeScanner) {
+                    html5QrcodeScanner = new Html5Qrcode('reader');
+                }
+
+                scannerRunning = true;
+                try {
+                    await html5QrcodeScanner.start(
+                        { facingMode: 'environment' },
+                        { fps: 10, qrbox: { width: 250, height: 250 } },
+                        function (decodedText) {
+                            if (scanCompleted) {
+                                return;
+                            }
+
+                            if (!isValidBarcode(decodedText)) {
+                                playSound(errorSound);
+                                showTemporaryAlert('条码格式无效！\n请检查是否为:\n- 12/15位纯数字\n- XF开头(12位)\n- SF开头(15位)', '#f5b93f', 2000);
+                                return;
+                            }
+
+                            barcodeInput.value = decodedText;
+                            scanCompleted = true;
+                            playSound(okSound);
+                            freezeFrame();
+                        },
+                        function () {
+                            // 每帧解码失败都会回调，这里不做输出
+                        }
+                    );
+                } catch (err) {
+                    scannerRunning = false;
+                    var msg = (err && err.message) ? err.message : String(err);
+                    showTemporaryAlert('摄像头启动失败：' + msg, '#f5b93f', 6000);
+                }
+            }
+
+            // 扫到单后把当前画面冻结成一张图片盖在取景框上，作为「已扫到」的视觉提示
+            function freezeFrame() {
+                var videoElement = document.querySelector('#reader video');
+                if (!videoElement || !videoElement.videoWidth) {
+                    return;
+                }
+
+                var maxWidth = 480;
+                var scale = Math.min(1, maxWidth / videoElement.videoWidth);
+                var canvas = document.createElement('canvas');
+                canvas.width = Math.round(videoElement.videoWidth * scale);
+                canvas.height = Math.round(videoElement.videoHeight * scale);
+                canvas.getContext('2d').drawImage(videoElement, 0, 0, canvas.width, canvas.height);
+
+                var img = document.createElement('img');
+                img.src = canvas.toDataURL('image/jpeg', 0.6);
+                img.className = 'snapshot';
+                document.getElementById('reader').appendChild(img);
+            }
+
+            function clearSnapshot() {
+                var old = document.querySelector('#reader .snapshot');
+                if (old) {
+                    old.remove();
+                }
+            }
+
+            function stopScanner() {
+                if (!html5QrcodeScanner || !scannerRunning) {
+                    return scannerStopPromise;
+                }
+                scannerRunning = false;
+                scannerStopPromise = html5QrcodeScanner.stop().catch(function () {});
+                return scannerStopPromise;
+            }
+
+            // 加载本日数据（单数、运费合计）
+            function loadTodayStats() {
+                fetch('/?route=freight-today', {
+                    headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
+                })
+                .then(function (res) { return res.json(); })
+                .then(function (data) {
+                    if (!data || !data.success) {
+                        return;
+                    }
+                    document.getElementById('todayCount').textContent = data.count;
+                    document.getElementById('todayFee').textContent = data.fee;
+                })
+                .catch(function () {});
+            }
+
+            // 运费数字键盘：用屏幕按键输入，避免呼出系统键盘导致页面跳动
+            document.querySelectorAll('#fee-keypad .key').forEach(function (btn) {
+                btn.addEventListener('click', function () {
+                    var action = btn.dataset.action;
+                    var key = btn.dataset.key;
+
+                    if (action === 'backspace') {
+                        feeInput.value = feeInput.value.slice(0, -1);
+                        return;
+                    }
+                    if (action === 'clear') {
+                        feeInput.value = '';
+                        return;
+                    }
+                    // 避免出现 0123 这样的前导零
+                    feeInput.value = feeInput.value === '0' ? key : feeInput.value + key;
+                });
+            });
+
+            // 防止点击运费输入框时呼出键盘（运费仅通过屏幕按键输入）
+            feeInput.addEventListener('focus', function () { feeInput.blur(); });
+
+            sendButton.addEventListener('click', function () {
+                var feeValue = feeInput.value;
+                var trackValue = barcodeInput.value;
+
+                if (!feeValue || !trackValue) {
+                    showTemporaryAlert('请填写有效的条形码和费用！', '#f5b93f');
+                    return;
+                }
+                if (!/^\d+(\.\d{1,2})?$/.test(feeValue)) {
+                    showTemporaryAlert('运费格式不正确，请重新输入！', '#f5b93f');
+                    return;
+                }
+
+                var fd = new FormData();
+                fd.append('_token', csrfToken);
+                fd.append('track_no', trackValue);
+                fd.append('fee', feeValue);
+
+                fetch('/?route=freight-save', {
+                    method: 'POST',
+                    headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                    body: fd
+                })
+                .then(function (response) { return response.json(); })
+                .then(function (data) {
+                    if (data.success) {
+                        showTemporaryAlert('上传成功！');
+                    } else if (data.message && data.message.indexOf('已录入') !== -1) {
+                        showTemporaryAlert('该运单已存在，已跳过', '#f5b93f', 1500);
+                    } else {
+                        showTemporaryAlert(data.message || '上传失败，请重试！', '#f5b93f');
+                        return;
+                    }
+
+                    feeInput.value = '';
+                    barcodeInput.value = '';
+                    scanCompleted = false;
+                    startScanner();
+                    loadTodayStats();
+                })
+                .catch(function () {
+                    showTemporaryAlert('上传失败，请重试！', '#f5b93f');
+                });
+            });
+
+            nextScanButton.addEventListener('click', function () {
+                barcodeInput.value = '';
+                feeInput.value = '';
+                scanCompleted = false;
+                startScanner();
+            });
+
+            // 切到后台时释放摄像头省电；回到前台重新打开，保证回来即可继续扫描
+            document.addEventListener('visibilitychange', function () {
+                if (document.hidden) {
+                    stopScanner();
+                } else {
+                    startScanner();
+                }
+            });
+
+            startScanner();
+            loadTodayStats();
+        })();
+    </script>
+    <?php
+    render_footer();
+    exit;
+}
+
+// 今日运费统计 + 最近 3 条（录入后局部刷新）
+if ($route === 'freight-today') {
+    $stats = freight_stats(today(), today());
+    $recent = list_freight_logs('', '', '', 3);
+
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode([
+        'success' => true,
+        'count' => $stats['count'],
+        'fee' => number_format($stats['fee'], 2),
+        'recent' => array_map(static function ($row) {
+            return [
+                'track_no' => (string) $row['track_no'],
+                'carrier' => (string) ($row['carrier'] ?: '未知'),
+                'fee' => number_format((float) $row['fee'], 2),
+                'time' => date('m-d H:i', strtotime((string) $row['created_at'])),
+            ];
+        }, $recent),
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// 保存一条运费
+if ($route === 'freight-save' && is_post_request()) {
+    $user = require_login();
+    verify_csrf();
+
+    $trackNo = trim((string) ($_POST['track_no'] ?? ''));
+    $rawFee = trim((string) ($_POST['fee'] ?? ''));
+
+    header('Content-Type: application/json; charset=utf-8');
+
+    if ($trackNo === '') {
+        echo json_encode(['success' => false, 'message' => '请填写运单号']);
+        exit;
+    }
+    if ($rawFee === '' || !is_numeric($rawFee)) {
+        echo json_encode(['success' => false, 'message' => '请填写运费金额']);
+        exit;
+    }
+
+    $result = create_freight_log($trackNo, (float) $rawFee);
+    if ($result['status'] === 'duplicate') {
+        echo json_encode(['success' => false, 'message' => '该运单号已录入过运费'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    if ($result['status'] !== 'ok') {
+        echo json_encode(['success' => false, 'message' => '保存失败']);
+        exit;
+    }
+
+    echo json_encode([
+        'success' => true,
+        'id' => $result['id'],
+        'track_no' => $trackNo,
+        'carrier' => detect_freight_carrier($trackNo),
+        'fee' => number_format((float) $rawFee, 2),
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// 运费报表
+if ($route === 'freight-report') {
+    require_admin();
+
+    $startDate = trim((string) ($_GET['start_date'] ?? ''));
+    $endDate = trim((string) ($_GET['end_date'] ?? ''));
+    $trackNo = trim((string) ($_GET['track_no'] ?? ''));
+
+    if ($startDate === '' && $endDate === '') {
+        $startDate = date('Y-m-01');
+        $endDate = today();
+    }
+
+    $stats = freight_stats($startDate, $endDate, $trackNo);
+    $logs = list_freight_logs($startDate, $endDate, $trackNo, 200);
+
+    render_header('运费报表', $user);
+    ?>
+    <div class="panel-card">
+        <h2 class="panel-title" style="margin-bottom: 12px;">📊 运费报表</h2>
+
+        <form method="get" action="/" class="freight-filter-form">
+            <input type="hidden" name="route" value="freight-report">
+            <label class="freight-filter-field">
+                <span>开始日期</span>
+                <input type="date" name="start_date" class="form-control" value="<?= h($startDate) ?>">
+            </label>
+            <label class="freight-filter-field">
+                <span>结束日期</span>
+                <input type="date" name="end_date" class="form-control" value="<?= h($endDate) ?>">
+            </label>
+            <label class="freight-filter-field">
+                <span>运单号</span>
+                <input type="text" name="track_no" class="form-control" value="<?= h($trackNo) ?>" placeholder="模糊匹配">
+            </label>
+            <button class="btn-primary" type="submit">查询</button>
+            <a class="tool-btn" href="/?route=freight-report">本月</a>
+        </form>
+
+        <div class="freight-stats-row">
+            <div class="freight-stat">
+                <span>总单量</span>
+                <strong><?= (int) $stats['count'] ?></strong>
+            </div>
+            <div class="freight-stat">
+                <span>总运费</span>
+                <strong>¥<?= number_format($stats['fee'], 2) ?></strong>
+            </div>
+        </div>
+
+        <div class="freight-table-wrap">
+            <table class="data-table freight-table">
+                <thead>
+                <tr>
+                    <th>运单号</th>
+                    <th>物流商</th>
+                    <th>运费</th>
+                    <th>录入时间</th>
+                </tr>
+                </thead>
+                <tbody>
+                <?php if (!$logs): ?>
+                    <tr><td colspan="4" style="text-align: center; color: var(--text-subtle); padding: 24px;">该条件下暂无运费记录</td></tr>
+                <?php else: ?>
+                    <?php foreach ($logs as $log): ?>
+                        <tr>
+                            <td><?= h($log['track_no']) ?></td>
+                            <td><?= h($log['carrier'] ?: '未知') ?></td>
+                            <td>¥<?= number_format((float) $log['fee'], 2) ?></td>
+                            <td><?= h(date('Y-m-d H:i', strtotime((string) $log['created_at']))) ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+        <div class="freight-table-note">最多显示最近 200 条；合计按当前筛选条件统计。</div>
+    </div>
+
+    <div class="panel-card">
+        <h3 class="panel-title" style="font-size: 15px;">📥 批量导入（CSV）</h3>
+        <form method="post" action="/?route=freight-import" enctype="multipart/form-data">
+            <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
+            <div class="form-group">
+                <label>CSV 文件（第一行表头，列顺序：运单号, 运费, 录入时间）</label>
+                <input type="file" name="csv" accept=".csv,text/csv" class="form-control" required>
+                <div class="form-hint">运单号重复的行会自动跳过；物流商按运单号自动识别。</div>
+            </div>
+            <button class="btn-primary" type="submit">开始导入</button>
+        </form>
+    </div>
+    <?php
+    render_footer();
+    exit;
+}
+
+// 运费 CSV 导入
+if ($route === 'freight-import' && is_post_request()) {
+    require_admin();
+    verify_csrf();
+
+    $file = $_FILES['csv'] ?? null;
+    if (!$file || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || !is_uploaded_file($file['tmp_name'])) {
+        flash('error', '请选择要导入的 CSV 文件');
+        redirect('/?route=freight-report');
+    }
+
+    $handle = fopen($file['tmp_name'], 'r');
+    if ($handle === false) {
+        flash('error', '无法读取上传的文件');
+        redirect('/?route=freight-report');
+    }
+
+    $total = 0;
+    $success = 0;
+    $skipped = 0;
+    $failed = 0;
+    $isHeader = true;
+
+    while (($data = fgetcsv($handle)) !== false) {
+        if ($isHeader) {
+            $isHeader = false;
+            continue;
+        }
+        $total++;
+
+        if (!is_array($data) || count($data) < 2) {
+            $failed++;
+            continue;
+        }
+
+        $trackNo = trim((string) $data[0]);
+        if ($trackNo !== '') {
+            $encoding = mb_detect_encoding($trackNo, ['UTF-8', 'GBK', 'GB2312'], true);
+            if ($encoding && $encoding !== 'UTF-8') {
+                $trackNo = mb_convert_encoding($trackNo, 'UTF-8', $encoding);
+            }
+        }
+
+        $fee = (float) ($data[1] ?? 0);
+        $createdAt = isset($data[2]) ? trim((string) $data[2]) : '';
+        $timestamp = $createdAt !== '' ? strtotime($createdAt) : false;
+        $createdAt = $timestamp ? date('Y-m-d H:i:s', $timestamp) : now();
+
+        if ($trackNo === '') {
+            $failed++;
+            continue;
+        }
+
+        $result = create_freight_log($trackNo, $fee, $createdAt);
+        if ($result['status'] === 'ok') {
+            $success++;
+        } elseif ($result['status'] === 'duplicate') {
+            $skipped++;
+        } else {
+            $failed++;
+        }
+    }
+
+    fclose($handle);
+
+    flash('success', "导入完成：共 {$total} 行，成功 {$success} 条，重复跳过 {$skipped} 条，失败 {$failed} 条");
+    redirect('/?route=freight-report');
 }
 
 // ==================== 旧路由兼容重定向 ====================

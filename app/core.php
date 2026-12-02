@@ -41,8 +41,70 @@ function db(): PDO
         $hasCommentsTable = (bool) $pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'post_comments'")->fetchColumn();
         if ($hasCommentsTable) {
             $commentColumns = $pdo->query('PRAGMA table_info(post_comments)')->fetchAll(PDO::FETCH_COLUMN, 1);
+
             if (!in_array('manufacturer_id', $commentColumns, true)) {
                 $pdo->exec('ALTER TABLE post_comments ADD COLUMN manufacturer_id INTEGER NULL');
+            }
+
+            // 「订 / 取」两个勾选状态；老数据里已完成的视为「已订 + 已取」
+            if (!in_array('is_ordered', $commentColumns, true)) {
+                $pdo->exec('ALTER TABLE post_comments ADD COLUMN is_ordered INTEGER NOT NULL DEFAULT 0');
+                $pdo->exec('UPDATE post_comments SET is_ordered = 1 WHERE is_done = 1');
+            }
+            if (!in_array('is_picked', $commentColumns, true)) {
+                $pdo->exec('ALTER TABLE post_comments ADD COLUMN is_picked INTEGER NOT NULL DEFAULT 0');
+                $pdo->exec('UPDATE post_comments SET is_picked = is_done');
+            }
+        }
+
+        // 产品明细表
+        $pdo->exec('CREATE TABLE IF NOT EXISTS post_products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            unit_price REAL NOT NULL DEFAULT 0,
+            quantity REAL NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
+        )');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_post_products_post_id ON post_products(post_id)');
+
+        // 运费统计表（从原「运费统计系统」融合进来）
+        $pdo->exec('CREATE TABLE IF NOT EXISTS freight_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            track_no TEXT NOT NULL,
+            carrier TEXT NULL,
+            fee REAL NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_freight_logs_track_no ON freight_logs(track_no)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_freight_logs_created_at ON freight_logs(created_at)');
+
+        // posts：新增订单号 / 运单号 / 实收金额 / 备注，并删除「期望发货期」
+        $hasPostsTable = (bool) $pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'posts'")->fetchColumn();
+        if ($hasPostsTable) {
+            $postColumns = $pdo->query('PRAGMA table_info(posts)')->fetchAll(PDO::FETCH_COLUMN, 1);
+
+            if (in_array('expected_ship_date', $postColumns, true)) {
+                // 该列是 NOT NULL 且无默认值，必须移除，否则新插入会失败；
+                // 当前 PHP 自带的 SQLite(3.31) 不支持 DROP COLUMN，只能重建表。
+                migrate_posts_drop_ship_date($pdo);
+            } else {
+                if (!in_array('order_no', $postColumns, true)) {
+                    $pdo->exec('ALTER TABLE posts ADD COLUMN order_no TEXT NULL');
+                }
+                if (!in_array('waybill_no', $postColumns, true)) {
+                    $pdo->exec('ALTER TABLE posts ADD COLUMN waybill_no TEXT NULL');
+                }
+                if (!in_array('received_amount', $postColumns, true)) {
+                    $pdo->exec('ALTER TABLE posts ADD COLUMN received_amount REAL NOT NULL DEFAULT 0');
+                }
+                if (!in_array('notes', $postColumns, true)) {
+                    $pdo->exec('ALTER TABLE posts ADD COLUMN notes TEXT NULL');
+                }
             }
         }
     }
@@ -50,14 +112,132 @@ function db(): PDO
     return $pdo;
 }
 
+/**
+ * 重建 posts 表以删除 expected_ship_date 列（SQLite 3.31 无 DROP COLUMN）。
+ * 保留原有数据与自增序列，并重建索引。
+ */
+function migrate_posts_drop_ship_date(PDO $pdo): void
+{
+    $pdo->exec('PRAGMA foreign_keys = OFF');
+    $pdo->beginTransaction();
+
+    try {
+        $pdo->exec('CREATE TABLE posts_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            author_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            order_no TEXT NULL,
+            waybill_no TEXT NULL,
+            received_amount REAL NOT NULL DEFAULT 0,
+            notes TEXT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT NULL,
+            deleted_by_user_id INTEGER NULL,
+            FOREIGN KEY (author_id) REFERENCES users(id),
+            FOREIGN KEY (deleted_by_user_id) REFERENCES users(id)
+        )');
+
+        $pdo->exec('INSERT INTO posts_migrated (id, author_id, content, created_at, updated_at, deleted_at, deleted_by_user_id)
+                    SELECT id, author_id, content, created_at, updated_at, deleted_at, deleted_by_user_id FROM posts');
+
+        $pdo->exec('DROP TABLE posts');
+        $pdo->exec('ALTER TABLE posts_migrated RENAME TO posts');
+
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_posts_author_id ON posts(author_id)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_posts_updated_at ON posts(updated_at)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_posts_deleted_at ON posts(deleted_at)');
+
+        $pdo->commit();
+    } catch (Throwable $e) {
+        $pdo->rollBack();
+        $pdo->exec('PRAGMA foreign_keys = ON');
+        throw $e;
+    }
+
+    $pdo->exec('PRAGMA foreign_keys = ON');
+}
+
 function now(): string
 {
     return date('Y-m-d H:i:s');
 }
 
+/**
+ * 解析「产品 / 备注」单输入框：第一段每行一款产品，空行之后的文字算备注。
+ *
+ * @return array{products: array<int, array{name: string, unit_price: int, quantity: int}>, notes: string}
+ */
+function parse_product_lines(string $text): array
+{
+    $text = str_replace(["\r\n", "\r"], "\n", $text);
+    if (trim($text) === '') {
+        return ['products' => [], 'notes' => ''];
+    }
+
+    $lines = explode("\n", $text);
+
+    $blankIndex = null;
+    foreach ($lines as $index => $line) {
+        if (trim($line) === '') {
+            $blankIndex = $index;
+            break;
+        }
+    }
+
+    $productLines = $blankIndex === null ? $lines : array_slice($lines, 0, $blankIndex);
+    $noteLines = $blankIndex === null ? [] : array_slice($lines, $blankIndex + 1);
+
+    $products = [];
+    foreach ($productLines as $line) {
+        $name = trim($line);
+        if ($name !== '') {
+            $products[] = ['name' => $name, 'unit_price' => 0, 'quantity' => 0];
+        }
+    }
+
+    return ['products' => $products, 'notes' => trim(implode("\n", $noteLines))];
+}
+
 function today(): string
 {
     return date('Y-m-d');
+}
+
+/**
+ * 根据运单号自动识别物流商（沿用原运费统计系统的规则）。
+ */
+function detect_freight_carrier(string $trackNo): string
+{
+    $trackNo = trim($trackNo);
+    if ($trackNo === '') {
+        return '未知';
+    }
+
+    $upper = strtoupper($trackNo);
+    $len = strlen($trackNo);
+
+    // 韵达常见写法：YD.434176491587502 / YD434176491587502
+    if (strpos($upper, 'YD') === 0) {
+        return '韵达';
+    }
+
+    if (ctype_digit($trackNo)) {
+        if ($len === 12 || $len === 15) {
+            return '韵达';
+        }
+        return '未知';
+    }
+
+    if ($len === 12 && strpos($upper, 'XF') === 0) {
+        return '信丰';
+    }
+
+    if ($len === 15 && strpos($upper, 'SF') === 0) {
+        return '顺丰';
+    }
+
+    return '未知';
 }
 
 /**

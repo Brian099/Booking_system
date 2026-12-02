@@ -7,23 +7,7 @@ function dispatch_post_webhook(string $eventType, int $postId): void
         return;
     }
 
-    $actionText = [
-        'post.created' => '发布',
-        'post.updated' => '修改',
-        'post.deleted' => '删除',
-        'post.restored' => '恢复',
-    ][$eventType] ?? '更新';
-
-    $creator = !empty($post['author_name']) ? $post['author_name'] : ($post['author_username'] ?? '订货员');
-    $content = (string) $post['content'];
-
-    // 拼接详细信息链接
-    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
-    $detailUrl = $scheme . '://' . $host . '/?route=post-view&id=' . (int) $post['id'];
-
-    // 按照参考文件格式拼接 content 文本
-    $textContent = "{$creator} [{$actionText}] 了订单！请及时查看并处理！\n- 关键词：{$content}\n\n查看详细信息：\n{$detailUrl}";
+    $textContent = build_post_webhook_text($post, $eventType);
 
     // 标准机器人与客户端接收的 JSON 格式
     $payloadArray = [
@@ -41,6 +25,48 @@ function dispatch_post_webhook(string $eventType, int $postId): void
     foreach ($subscriptions as $subscription) {
         send_webhook_request($subscription, $eventType, $payload);
     }
+}
+
+/**
+ * 把订单（产品 / 备注 / 金额 / 单号）拼成一段连续文案，用于 Webhook 推送。
+ */
+function build_post_webhook_text(array $post, string $eventType): string
+{
+    $actionText = [
+        'post.created' => '发布',
+        'post.updated' => '修改',
+        'post.deleted' => '删除',
+        'post.restored' => '恢复',
+    ][$eventType] ?? '更新';
+
+    $creator = !empty($post['author_name']) ? $post['author_name'] : ($post['author_username'] ?? '订货员');
+
+    // 拼接详细信息链接
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $detailUrl = $scheme . '://' . $host . '/?route=post-view&id=' . (int) $post['id'];
+
+    // 产品 + 备注拼成连续文案（不输出表格）
+    $productNames = [];
+    foreach (get_post_products((int) $post['id']) as $product) {
+        $name = trim((string) $product['name']);
+        if ($name !== '') {
+            $productNames[] = $name;
+        }
+    }
+
+    $lines = ["{$creator} [{$actionText}] 了订单！请及时查看并处理！"];
+
+    if ($productNames) {
+        $lines[] = '- 产品：' . implode('、', $productNames);
+    }
+
+    $notes = trim((string) ($post['notes'] ?? ''));
+    if ($notes !== '') {
+        $lines[] = '- 备注：' . preg_replace('/\s*\n\s*/u', '；', $notes);
+    }
+
+    return implode("\n", $lines) . "\n\n查看详细信息：\n{$detailUrl}";
 }
 
 function send_webhook_request(array $subscription, string $eventType, string $payload): void

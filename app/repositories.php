@@ -155,11 +155,11 @@ function list_used_manufacturers(bool $isDone): array
         FROM post_comments c
         INNER JOIN posts p ON p.id = c.post_id
         INNER JOIN manufacturers m ON m.id = c.manufacturer_id
-        WHERE c.is_done = :is_done
+        WHERE c.is_picked = :is_picked
         AND p.deleted_at IS NULL
         ORDER BY m.sort_order ASC, m.id ASC
     ');
-    $stmt->execute(['is_done' => $isDone ? 1 : 0]);
+    $stmt->execute(['is_picked' => $isDone ? 1 : 0]);
 
     return $stmt->fetchAll();
 }
@@ -173,11 +173,11 @@ function count_comments_without_manufacturer(bool $isDone): int
         SELECT COUNT(*) AS count
         FROM post_comments c
         INNER JOIN posts p ON p.id = c.post_id
-        WHERE c.is_done = :is_done
+        WHERE c.is_picked = :is_picked
         AND p.deleted_at IS NULL
         AND c.manufacturer_id IS NULL
     ');
-    $stmt->execute(['is_done' => $isDone ? 1 : 0]);
+    $stmt->execute(['is_picked' => $isDone ? 1 : 0]);
 
     return (int) ($stmt->fetchColumn() ?: 0);
 }
@@ -225,7 +225,7 @@ function set_comment_manufacturer(int $commentId, ?int $manufacturerId): void
     ]);
 }
 
-function create_post(int $authorId, string $content, string $expectedShipDate, array $images): int
+function create_post(int $authorId, string $content, string $orderNo, string $waybillNo, float $receivedAmount, string $notes, array $products, array $images): int
 {
     $time = now();
     $pdo = db();
@@ -233,13 +233,16 @@ function create_post(int $authorId, string $content, string $expectedShipDate, a
 
     try {
         $stmt = $pdo->prepare(
-            'INSERT INTO posts (author_id, content, expected_ship_date, created_at, updated_at)
-             VALUES (:author_id, :content, :expected_ship_date, :created_at, :updated_at)'
+            'INSERT INTO posts (author_id, content, order_no, waybill_no, received_amount, notes, created_at, updated_at)
+             VALUES (:author_id, :content, :order_no, :waybill_no, :received_amount, :notes, :created_at, :updated_at)'
         );
         $stmt->execute([
             'author_id' => $authorId,
             'content' => trim($content),
-            'expected_ship_date' => $expectedShipDate,
+            'order_no' => trim($orderNo) !== '' ? trim($orderNo) : null,
+            'waybill_no' => trim($waybillNo) !== '' ? trim($waybillNo) : null,
+            'received_amount' => max(0, $receivedAmount),
+            'notes' => trim($notes) !== '' ? trim($notes) : null,
             'created_at' => $time,
             'updated_at' => $time,
         ]);
@@ -262,7 +265,10 @@ function create_post(int $authorId, string $content, string $expectedShipDate, a
             }
         }
 
+        insert_post_products($pdo, $postId, $products);
+
         $pdo->commit();
+
         return $postId;
     } catch (Throwable $e) {
         $pdo->rollBack();
@@ -270,7 +276,7 @@ function create_post(int $authorId, string $content, string $expectedShipDate, a
     }
 }
 
-function update_post_record(int $postId, string $content, string $expectedShipDate, array $newImages, array $removeImageIds = []): void
+function update_post_record(int $postId, string $content, string $orderNo, string $waybillNo, float $receivedAmount, string $notes, array $newImages, array $removeImageIds = []): void
 {
     $pdo = db();
     $pdo->beginTransaction();
@@ -278,13 +284,17 @@ function update_post_record(int $postId, string $content, string $expectedShipDa
     try {
         $stmt = $pdo->prepare(
             'UPDATE posts
-             SET content = :content, expected_ship_date = :expected_ship_date, updated_at = :updated_at
+             SET content = :content, order_no = :order_no, waybill_no = :waybill_no,
+                 received_amount = :received_amount, notes = :notes, updated_at = :updated_at
              WHERE id = :id'
         );
         $stmt->execute([
             'id' => $postId,
             'content' => trim($content),
-            'expected_ship_date' => $expectedShipDate,
+            'order_no' => trim($orderNo) !== '' ? trim($orderNo) : null,
+            'waybill_no' => trim($waybillNo) !== '' ? trim($waybillNo) : null,
+            'received_amount' => max(0, $receivedAmount),
+            'notes' => trim($notes) !== '' ? trim($notes) : null,
             'updated_at' => now(),
         ]);
 
@@ -466,11 +476,6 @@ function list_posts(array $filters, string $scope, int $currentUserId, bool $inc
         $params['date_to'] = $filters['date_to'];
     }
 
-    if (!empty($filters['expected_ship_date'])) {
-        $conditions[] = 'p.expected_ship_date = :expected_ship_date';
-        $params['expected_ship_date'] = $filters['expected_ship_date'];
-    }
-
     if (!empty($filters['tag_id'])) {
         if ($filters['tag_id'] === 'pending') {
             // 待处理记录：既没有标签、也没有注释
@@ -520,6 +525,8 @@ function list_posts(array $filters, string $scope, int $currentUserId, bool $inc
     $imagesMap = get_images_for_posts($postIds);
     $tagsMap = get_tags_for_posts($postIds);
     $commentsMap = get_comments_for_posts($postIds);
+    $productsMap = get_products_for_posts($postIds);
+    $freightMap = get_freight_map_by_track_nos(array_column($posts, 'waybill_no'));
 
     foreach ($posts as &$post) {
         $postId = (int) $post['id'];
@@ -527,10 +534,243 @@ function list_posts(array $filters, string $scope, int $currentUserId, bool $inc
         $post['tags'] = $tagsMap[$postId] ?? [];
         $post['comments'] = $commentsMap[$postId] ?? [];
         $post['comment_count'] = count($post['comments']);
+        $post['products'] = $productsMap[$postId] ?? [];
+        $waybillNo = trim((string) ($post['waybill_no'] ?? ''));
+        $post['freight'] = $waybillNo !== '' ? ($freightMap[$waybillNo] ?? null) : null;
     }
     unset($post);
 
     return $posts;
+}
+
+/**
+ * 批量取多个 Post 的产品明细。
+ */
+function get_products_for_posts(array $postIds): array
+{
+    if (!$postIds) {
+        return [];
+    }
+
+    $placeholders = implode(',', array_fill(0, count($postIds), '?'));
+    $stmt = db()->prepare("SELECT * FROM post_products WHERE post_id IN ($placeholders) ORDER BY sort_order ASC, id ASC");
+    $stmt->execute($postIds);
+
+    $result = [];
+    foreach ($stmt->fetchAll() as $product) {
+        $result[(int) $product['post_id']][] = $product;
+    }
+
+    return $result;
+}
+
+function get_post_products(int $postId): array
+{
+    $stmt = db()->prepare('SELECT * FROM post_products WHERE post_id = :post_id ORDER BY sort_order ASC, id ASC');
+    $stmt->execute(['post_id' => $postId]);
+
+    return $stmt->fetchAll();
+}
+
+/**
+ * 覆盖某个 Post 的产品明细（空名称的行会被忽略）。调用方负责事务。
+ */
+function insert_post_products(PDO $pdo, int $postId, array $products): void
+{
+    $pdo->prepare('DELETE FROM post_products WHERE post_id = :post_id')->execute(['post_id' => $postId]);
+
+    $stmt = $pdo->prepare(
+        'INSERT INTO post_products (post_id, name, unit_price, quantity, sort_order, created_at, updated_at)
+         VALUES (:post_id, :name, :unit_price, :quantity, :sort_order, :created_at, :updated_at)'
+    );
+
+    $time = now();
+    $sort = 0;
+    foreach ($products as $product) {
+        $name = trim((string) ($product['name'] ?? ''));
+        if ($name === '') {
+            continue;
+        }
+        $sort++;
+        $stmt->execute([
+            'post_id' => $postId,
+            'name' => $name,
+            'unit_price' => max(0, (float) ($product['unit_price'] ?? 0)),
+            'quantity' => max(0, (float) ($product['quantity'] ?? 0)),
+            'sort_order' => $sort,
+            'created_at' => $time,
+            'updated_at' => $time,
+        ]);
+    }
+}
+
+/* ==================== 运费统计（原「运费统计系统」功能） ==================== */
+
+/**
+ * 按运单号取运费记录。
+ */
+function find_freight_by_track_no(string $trackNo): ?array
+{
+    $trackNo = trim($trackNo);
+    if ($trackNo === '') {
+        return null;
+    }
+
+    $stmt = db()->prepare('SELECT * FROM freight_logs WHERE track_no = :track_no ORDER BY id DESC LIMIT 1');
+    $stmt->execute(['track_no' => $trackNo]);
+    $row = $stmt->fetch();
+
+    return $row ?: null;
+}
+
+/**
+ * 新增一条运费记录；同一运单号已存在时不重复写入。
+ *
+ * @return array{status: string, id?: int}
+ */
+function create_freight_log(string $trackNo, float $fee, ?string $createdAt = null): array
+{
+    $trackNo = trim($trackNo);
+    if ($trackNo === '') {
+        return ['status' => 'invalid'];
+    }
+
+    if (find_freight_by_track_no($trackNo)) {
+        return ['status' => 'duplicate'];
+    }
+
+    $time = $createdAt !== null && trim($createdAt) !== '' ? trim($createdAt) : now();
+    $stmt = db()->prepare(
+        'INSERT INTO freight_logs (track_no, carrier, fee, created_at, updated_at)
+         VALUES (:track_no, :carrier, :fee, :created_at, :updated_at)'
+    );
+    $stmt->execute([
+        'track_no' => $trackNo,
+        'carrier' => detect_freight_carrier($trackNo),
+        'fee' => max(0, $fee),
+        'created_at' => $time,
+        'updated_at' => $time,
+    ]);
+
+    return ['status' => 'ok', 'id' => (int) db()->lastInsertId()];
+}
+
+/**
+ * 构造运费查询条件（报表与统计共用）。
+ */
+function freight_query_parts(string $startDate, string $endDate, string $trackNo): array
+{
+    $conditions = [];
+    $params = [];
+
+    if (trim($startDate) !== '') {
+        $conditions[] = 'created_at >= :start_date';
+        $params['start_date'] = trim($startDate) . ' 00:00:00';
+    }
+    if (trim($endDate) !== '') {
+        $conditions[] = 'created_at <= :end_date';
+        $params['end_date'] = trim($endDate) . ' 23:59:59';
+    }
+    if (trim($trackNo) !== '') {
+        $conditions[] = 'track_no LIKE :track_no';
+        $params['track_no'] = '%' . trim($trackNo) . '%';
+    }
+
+    return [$conditions ? ' WHERE ' . implode(' AND ', $conditions) : '', $params];
+}
+
+function list_freight_logs(string $startDate = '', string $endDate = '', string $trackNo = '', int $limit = 200): array
+{
+    [$where, $params] = freight_query_parts($startDate, $endDate, $trackNo);
+
+    $sql = 'SELECT * FROM freight_logs' . $where . ' ORDER BY created_at DESC, id DESC';
+    if ($limit > 0) {
+        $sql .= ' LIMIT ' . (int) $limit;
+    }
+
+    $stmt = db()->prepare($sql);
+    $stmt->execute($params);
+
+    return $stmt->fetchAll();
+}
+
+/**
+ * @return array{count: int, fee: float}
+ */
+function freight_stats(string $startDate = '', string $endDate = '', string $trackNo = ''): array
+{
+    [$where, $params] = freight_query_parts($startDate, $endDate, $trackNo);
+
+    $stmt = db()->prepare('SELECT COUNT(*) AS total_count, COALESCE(SUM(fee), 0) AS total_fee FROM freight_logs' . $where);
+    $stmt->execute($params);
+    $row = $stmt->fetch();
+
+    return [
+        'count' => (int) ($row['total_count'] ?? 0),
+        'fee' => (float) ($row['total_fee'] ?? 0),
+    ];
+}
+
+/**
+ * 批量按运单号取运费，返回 track_no => 记录。
+ */
+function get_freight_map_by_track_nos(array $trackNos): array
+{
+    $trackNos = array_values(array_unique(array_filter(array_map(static function ($v) {
+        return trim((string) $v);
+    }, $trackNos), static function ($v) {
+        return $v !== '';
+    })));
+
+    if (!$trackNos) {
+        return [];
+    }
+
+    $placeholders = implode(',', array_fill(0, count($trackNos), '?'));
+    $stmt = db()->prepare("SELECT * FROM freight_logs WHERE track_no IN ($placeholders) ORDER BY id ASC");
+    $stmt->execute($trackNos);
+
+    $result = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $result[(string) $row['track_no']] = $row;
+    }
+
+    return $result;
+}
+
+/**
+ * 覆盖某个 Post 的产品明细（自带事务）。
+ */
+function replace_post_products(int $postId, array $products): void
+{
+    $pdo = db();
+    $pdo->beginTransaction();
+
+    try {
+        insert_post_products($pdo, $postId, $products);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        $pdo->rollBack();
+        throw $e;
+    }
+}
+
+/**
+ * 管理员修改单价 / 数量（输入即保存）。
+ */
+function update_product_values(int $productId, float $unitPrice, float $quantity): void
+{
+    $stmt = db()->prepare(
+        'UPDATE post_products
+         SET unit_price = :unit_price, quantity = :quantity, updated_at = :updated_at
+         WHERE id = :id'
+    );
+    $stmt->execute([
+        'id' => $productId,
+        'unit_price' => max(0, $unitPrice),
+        'quantity' => max(0, $quantity),
+        'updated_at' => now(),
+    ]);
 }
 
 /**
@@ -667,8 +907,8 @@ function toggle_post_tag(int $postId, int $tagId, int $taggedByUserId): bool
 function create_comment(int $postId, int $userId, string $content): int
 {
     $stmt = db()->prepare(
-        'INSERT INTO post_comments (post_id, user_id, content, is_done, done_at, created_at, updated_at)
-         VALUES (:post_id, :user_id, :content, 0, NULL, :created_at, :updated_at)'
+        'INSERT INTO post_comments (post_id, user_id, content, is_done, is_ordered, is_picked, done_at, created_at, updated_at)
+         VALUES (:post_id, :user_id, :content, 0, 0, 0, NULL, :created_at, :updated_at)'
     );
     $time = now();
     $stmt->execute([
@@ -691,32 +931,34 @@ function find_comment_by_id(int $commentId): ?array
     return $comment ?: null;
 }
 
-function toggle_comment_done(int $commentId): void
+/**
+ * 写入「订 / 取」两个勾选状态。is_done 仍与「取」保持同步，兼容旧逻辑与旧数据。
+ */
+function set_comment_flags(int $commentId, int $isOrdered, int $isPicked): void
 {
-    $comment = find_comment_by_id($commentId);
-    if (!$comment) {
-        return;
-    }
+    $isOrdered = $isOrdered ? 1 : 0;
+    $isPicked = $isPicked ? 1 : 0;
 
-    $isDone = (int) $comment['is_done'] === 1 ? 0 : 1;
-    $doneAt = $isDone ? now() : null;
     $stmt = db()->prepare(
         'UPDATE post_comments
-         SET is_done = :is_done, done_at = :done_at, updated_at = :updated_at
+         SET is_ordered = :is_ordered, is_picked = :is_picked, is_done = :is_done,
+             done_at = :done_at, updated_at = :updated_at
          WHERE id = :id'
     );
     $stmt->execute([
         'id' => $commentId,
-        'is_done' => $isDone,
-        'done_at' => $doneAt,
+        'is_ordered' => $isOrdered,
+        'is_picked' => $isPicked,
+        'is_done' => $isPicked,
+        'done_at' => $isPicked ? now() : null,
         'updated_at' => now(),
     ]);
 }
 
 function list_comments_by_status(bool $isDone, string $keyword = ''): array
 {
-    $conditions = ['c.is_done = :is_done', 'p.deleted_at IS NULL'];
-    $params = ['is_done' => $isDone ? 1 : 0];
+    $conditions = ['c.is_picked = :is_picked', 'p.deleted_at IS NULL'];
+    $params = ['is_picked' => $isDone ? 1 : 0];
 
     if (trim($keyword) !== '') {
         $conditions[] = '(c.content LIKE :keyword OR m.name LIKE :keyword)';
