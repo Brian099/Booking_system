@@ -2005,6 +2005,10 @@ button, input, select, textarea {
     .app-layout {
         flex-direction: column;
     }
+    /* 手机端：只有「全部记录 / 我的记录」显示搜索框 */
+    .search-form-hide-mobile {
+        display: none;
+    }
     .app-sidebar {
         width: 100%;
         height: auto;
@@ -2465,4 +2469,21 @@ button, input, select, textarea {
 
 .memo-freight strong {
     color: var(--text-main);
+}
+
+/* ==================== 利润统计 ==================== */
+.profit-positive {
+    color: var(--success);
+}
+
+.profit-negative {
+    color: var(--danger);
+}
+
+.freight-stat strong.profit-positive {
+    color: var(--success);
+}
+
+.freight-stat strong.profit-negative {
+    color: var(--danger);
 }

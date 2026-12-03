@@ -60,8 +60,9 @@ function render_memos_sidebar(?array $user, array $queryParams): void
             </div>
         </div>
 
-        <!-- 搜索框（手机端始终保留） -->
-        <form method="get" action="/" class="search-form">
+        <!-- 搜索框：手机端仅在「全部记录 / 我的记录」显示 -->
+        <?php $showMobileSearch = in_array($activeRoute, ['posts', 'my-posts'], true); ?>
+        <form method="get" action="/" class="search-form <?= $showMobileSearch ? '' : 'search-form-hide-mobile' ?>">
             <input type="hidden" name="route" value="<?= h($filterRoute) ?>">
             <span class="search-icon">🔍</span>
             <input type="text" name="keyword" class="search-input" value="<?= h($currentKeyword) ?>" placeholder="搜索订货记录...">
@@ -143,6 +144,9 @@ function render_memos_sidebar(?array $user, array $queryParams): void
                         <span class="icon">📊</span> 运费报表
                     </a>
                 <?php endif; ?>
+                <a class="nav-item <?= $activeRoute === 'profit-report' ? 'active' : '' ?>" href="/?route=profit-report">
+                    <span class="icon">📈</span> 利润统计
+                </a>
             </nav>
 
             <!-- 标签区 -->
@@ -2634,6 +2638,191 @@ if ($route === 'pending-comments') {
     exit;
 }
 
+// ==================== 业务员利润统计 ====================
+if ($route === 'profit-report') {
+    $startDate = trim((string) ($_GET['start_date'] ?? ''));
+    $endDate = trim((string) ($_GET['end_date'] ?? ''));
+    if ($startDate === '' && $endDate === '') {
+        $startDate = date('Y-m-01');
+        $endDate = today();
+    }
+
+    $viewerIsAdmin = is_admin();
+    // 普通用户只能看自己的；管理员可按业务员筛选
+    $filterUserId = $viewerIsAdmin ? (int) ($_GET['user_id'] ?? 0) : (int) $user['id'];
+    $onlyUserId = $filterUserId > 0 ? $filterUserId : null;
+
+    $profitUserRows = profit_report_by_user($startDate, $endDate, $onlyUserId);
+    $profitDetailRows = profit_report_posts($startDate, $endDate, $onlyUserId, 200);
+
+    $profitTotals = ['post_count' => 0, 'received' => 0.0, 'cost' => 0.0, 'freight' => 0.0, 'profit' => 0.0];
+    foreach ($profitUserRows as $profitRow) {
+        $profitTotals['post_count'] += $profitRow['post_count'];
+        $profitTotals['received'] += $profitRow['received'];
+        $profitTotals['cost'] += $profitRow['cost'];
+        $profitTotals['freight'] += $profitRow['freight'];
+        $profitTotals['profit'] += $profitRow['profit'];
+    }
+
+    $profitFilterUsers = $viewerIsAdmin ? list_users() : [];
+    $profitQueryBase = 'start_date=' . urlencode($startDate) . '&end_date=' . urlencode($endDate);
+    $profitColspan = $viewerIsAdmin ? 7 : 6;
+
+    // 快捷时间段：本月 / 上月
+    $thisMonthStart = date('Y-m-01');
+    $thisMonthEnd = date('Y-m-t');
+    $lastMonthStart = date('Y-m-01', strtotime('first day of last month'));
+    $lastMonthEnd = date('Y-m-t', strtotime('first day of last month'));
+
+    render_header('利润统计', $user);
+    ?>
+    <div class="panel-card">
+        <h2 class="panel-title" style="margin-bottom: 12px;">📈 利润统计</h2>
+
+        <form method="get" action="/" class="freight-filter-form">
+            <input type="hidden" name="route" value="profit-report">
+            <label class="freight-filter-field">
+                <span>开始日期</span>
+                <input type="date" name="start_date" class="form-control" value="<?= h($startDate) ?>">
+            </label>
+            <label class="freight-filter-field">
+                <span>结束日期</span>
+                <input type="date" name="end_date" class="form-control" value="<?= h($endDate) ?>">
+            </label>
+            <?php if ($viewerIsAdmin): ?>
+                <label class="freight-filter-field">
+                    <span>业务员</span>
+                    <select name="user_id" class="form-control">
+                        <option value="0">全部业务员</option>
+                        <?php foreach ($profitFilterUsers as $profitUser): ?>
+                            <option value="<?= (int) $profitUser['id'] ?>" <?= (int) $profitUser['id'] === $filterUserId ? 'selected' : '' ?>><?= h($profitUser['display_name']) ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </label>
+            <?php endif; ?>
+            <button class="btn-primary" type="submit">查询</button>
+            <a class="tool-btn" href="/?route=profit-report&start_date=<?= h($thisMonthStart) ?>&end_date=<?= h($thisMonthEnd) ?>">本月</a>
+            <a class="tool-btn" href="/?route=profit-report&start_date=<?= h($lastMonthStart) ?>&end_date=<?= h($lastMonthEnd) ?>">上月</a>
+        </form>
+
+        <div class="freight-stats-row">
+            <div class="freight-stat">
+                <span>订单数</span>
+                <strong><?= (int) $profitTotals['post_count'] ?></strong>
+            </div>
+            <div class="freight-stat">
+                <span>实收合计</span>
+                <strong>¥<?= number_format($profitTotals['received'], 2) ?></strong>
+            </div>
+            <div class="freight-stat">
+                <span>成本合计</span>
+                <strong>¥<?= number_format($profitTotals['cost'], 2) ?></strong>
+            </div>
+            <div class="freight-stat">
+                <span>运费合计</span>
+                <strong>¥<?= number_format($profitTotals['freight'], 2) ?></strong>
+            </div>
+            <div class="freight-stat">
+                <span>利润合计</span>
+                <strong class="<?= $profitTotals['profit'] < 0 ? 'profit-negative' : 'profit-positive' ?>">¥<?= number_format($profitTotals['profit'], 2) ?></strong>
+            </div>
+        </div>
+
+        <?php if ($viewerIsAdmin): ?>
+            <h3 class="panel-title" style="font-size: 14px;">按业务员汇总</h3>
+            <div class="freight-table-wrap">
+                <table class="data-table">
+                    <thead>
+                    <tr>
+                        <th>业务员</th>
+                        <th>订单数</th>
+                        <th>实收合计</th>
+                        <th>成本合计</th>
+                        <th>运费合计</th>
+                        <th>利润合计</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    <?php if (!$profitUserRows): ?>
+                        <tr><td colspan="6" style="text-align: center; color: var(--text-subtle); padding: 20px;">该时间段内暂无数据</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($profitUserRows as $profitRow): ?>
+                            <tr>
+                                <td>
+                                    <a href="/?route=profit-report&<?= h($profitQueryBase) ?>&user_id=<?= (int) $profitRow['user_id'] ?>" title="只看该业务员"><?= h($profitRow['user_name']) ?></a>
+                                </td>
+                                <td><?= (int) $profitRow['post_count'] ?></td>
+                                <td>¥<?= number_format($profitRow['received'], 2) ?></td>
+                                <td>¥<?= number_format($profitRow['cost'], 2) ?></td>
+                                <td>¥<?= number_format($profitRow['freight'], 2) ?></td>
+                                <td class="<?= $profitRow['profit'] < 0 ? 'profit-negative' : 'profit-positive' ?>">¥<?= number_format($profitRow['profit'], 2) ?></td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    </tbody>
+                    <?php if ($profitUserRows): ?>
+                        <tfoot>
+                        <tr>
+                            <td><strong>合计</strong></td>
+                            <td><strong><?= (int) $profitTotals['post_count'] ?></strong></td>
+                            <td><strong>¥<?= number_format($profitTotals['received'], 2) ?></strong></td>
+                            <td><strong>¥<?= number_format($profitTotals['cost'], 2) ?></strong></td>
+                            <td><strong>¥<?= number_format($profitTotals['freight'], 2) ?></strong></td>
+                            <td class="<?= $profitTotals['profit'] < 0 ? 'profit-negative' : 'profit-positive' ?>"><strong>¥<?= number_format($profitTotals['profit'], 2) ?></strong></td>
+                        </tr>
+                        </tfoot>
+                    <?php endif; ?>
+                </table>
+            </div>
+        <?php endif; ?>
+
+        <h3 class="panel-title" style="font-size: 14px; margin-top: 18px;">订单明细（最多 200 条）</h3>
+        <div class="freight-table-wrap">
+            <table class="data-table">
+                <thead>
+                <tr>
+                    <th>日期</th>
+                    <?php if ($viewerIsAdmin): ?><th>业务员</th><?php endif; ?>
+                    <th>订单号</th>
+                    <th>实收</th>
+                    <th>成本</th>
+                    <th>运费</th>
+                    <th>利润</th>
+                </tr>
+                </thead>
+                <tbody>
+                <?php if (!$profitDetailRows): ?>
+                    <tr><td colspan="<?= (int) $profitColspan ?>" style="text-align: center; color: var(--text-subtle); padding: 20px;">该时间段内暂无数据</td></tr>
+                <?php else: ?>
+                    <?php foreach ($profitDetailRows as $profitDetail): ?>
+                        <tr>
+                            <td><?= h(date('Y-m-d', strtotime($profitDetail['created_at']))) ?></td>
+                            <?php if ($viewerIsAdmin): ?><td><?= h($profitDetail['author_name']) ?></td><?php endif; ?>
+                            <td>
+                                <a href="/?route=post-view&id=<?= (int) $profitDetail['id'] ?>">
+                                    <?= $profitDetail['order_no'] !== '' ? h($profitDetail['order_no']) : ('#' . (int) $profitDetail['id']) ?>
+                                </a>
+                            </td>
+                            <td>¥<?= number_format($profitDetail['received'], 2) ?></td>
+                            <td>¥<?= number_format($profitDetail['cost'], 2) ?></td>
+                            <td>¥<?= number_format($profitDetail['freight'], 2) ?></td>
+                            <td class="<?= $profitDetail['profit'] < 0 ? 'profit-negative' : 'profit-positive' ?>">¥<?= number_format($profitDetail['profit'], 2) ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+        <div class="freight-table-note">
+            统计口径：按订单发布日期（创建时间）筛选；利润 = 实收金额 − 产品成本合计 − 运费（按运单号自动关联运费表）。
+            <?php if (!$viewerIsAdmin): ?>当前仅显示你自己的数据。<?php endif; ?>
+        </div>
+    </div>
+    <?php
+    render_footer();
+    exit;
+}
+
 // ==================== 运费录入（融合原「运费统计系统」，UI 与原项目一致） ====================
 if ($route === 'freight') {
     $freightTodayStats = freight_stats(today(), today());
@@ -3034,6 +3223,12 @@ if ($route === 'freight-report') {
     $stats = freight_stats($startDate, $endDate, $trackNo);
     $logs = list_freight_logs($startDate, $endDate, $trackNo, 200);
 
+    // 快捷时间段：本月 / 上月
+    $freightThisMonthStart = date('Y-m-01');
+    $freightThisMonthEnd = date('Y-m-t');
+    $freightLastMonthStart = date('Y-m-01', strtotime('first day of last month'));
+    $freightLastMonthEnd = date('Y-m-t', strtotime('first day of last month'));
+
     render_header('运费报表', $user);
     ?>
     <div class="panel-card">
@@ -3054,7 +3249,8 @@ if ($route === 'freight-report') {
                 <input type="text" name="track_no" class="form-control" value="<?= h($trackNo) ?>" placeholder="模糊匹配">
             </label>
             <button class="btn-primary" type="submit">查询</button>
-            <a class="tool-btn" href="/?route=freight-report">本月</a>
+            <a class="tool-btn" href="/?route=freight-report&start_date=<?= h($freightThisMonthStart) ?>&end_date=<?= h($freightThisMonthEnd) ?>">本月</a>
+            <a class="tool-btn" href="/?route=freight-report&start_date=<?= h($freightLastMonthStart) ?>&end_date=<?= h($freightLastMonthEnd) ?>">上月</a>
         </form>
 
         <div class="freight-stats-row">

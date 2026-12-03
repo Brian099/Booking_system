@@ -773,6 +773,137 @@ function update_product_values(int $productId, float $unitPrice, float $quantity
     ]);
 }
 
+/* ==================== 业务员利润统计 ==================== */
+
+/**
+ * 按业务员汇总某时间段内的利润。
+ * 利润 = 实收金额 − 产品成本合计（单价×数量）− 运费（按运单号关联运费表）
+ *
+ * @return array<int, array{user_id: int, user_name: string, post_count: int, received: float, cost: float, freight: float, profit: float}>
+ */
+function profit_report_by_user(string $startDate, string $endDate, ?int $onlyUserId = null): array
+{
+    $conditions = ['p.deleted_at IS NULL'];
+    $params = [];
+
+    if ($startDate !== '') {
+        $conditions[] = 'date(p.created_at) >= :start_date';
+        $params['start_date'] = $startDate;
+    }
+    if ($endDate !== '') {
+        $conditions[] = 'date(p.created_at) <= :end_date';
+        $params['end_date'] = $endDate;
+    }
+    if ($onlyUserId !== null && $onlyUserId > 0) {
+        $conditions[] = 'p.author_id = :only_user_id';
+        $params['only_user_id'] = $onlyUserId;
+    }
+
+    $sql = '
+        SELECT u.id AS user_id, u.display_name AS user_name,
+               COUNT(p.id) AS post_count,
+               COALESCE(SUM(p.received_amount), 0) AS received,
+               COALESCE(SUM(COALESCE((
+                   SELECT SUM(pp.unit_price * pp.quantity) FROM post_products pp WHERE pp.post_id = p.id
+               ), 0)), 0) AS cost,
+               COALESCE(SUM(COALESCE((
+                   SELECT f.fee FROM freight_logs f WHERE f.track_no = p.waybill_no ORDER BY f.id DESC LIMIT 1
+               ), 0)), 0) AS freight
+        FROM posts p
+        INNER JOIN users u ON u.id = p.author_id
+        WHERE ' . implode(' AND ', $conditions) . '
+        GROUP BY u.id, u.display_name
+    ';
+
+    $stmt = db()->prepare($sql);
+    $stmt->execute($params);
+
+    $rows = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $received = (float) $row['received'];
+        $cost = (float) $row['cost'];
+        $freight = (float) $row['freight'];
+
+        $rows[] = [
+            'user_id' => (int) $row['user_id'],
+            'user_name' => (string) $row['user_name'],
+            'post_count' => (int) $row['post_count'],
+            'received' => $received,
+            'cost' => $cost,
+            'freight' => $freight,
+            'profit' => $received - $cost - $freight,
+        ];
+    }
+
+    usort($rows, static function ($a, $b) {
+        return $b['profit'] <=> $a['profit'];
+    });
+
+    return $rows;
+}
+
+/**
+ * 某时间段内的订单利润明细（最多 $limit 条）。
+ */
+function profit_report_posts(string $startDate, string $endDate, ?int $onlyUserId = null, int $limit = 200): array
+{
+    $conditions = ['p.deleted_at IS NULL'];
+    $params = [];
+
+    if ($startDate !== '') {
+        $conditions[] = 'date(p.created_at) >= :start_date';
+        $params['start_date'] = $startDate;
+    }
+    if ($endDate !== '') {
+        $conditions[] = 'date(p.created_at) <= :end_date';
+        $params['end_date'] = $endDate;
+    }
+    if ($onlyUserId !== null && $onlyUserId > 0) {
+        $conditions[] = 'p.author_id = :only_user_id';
+        $params['only_user_id'] = $onlyUserId;
+    }
+
+    $sql = '
+        SELECT p.id, p.order_no, p.waybill_no, p.received_amount, p.created_at,
+               p.author_id, u.display_name AS author_name,
+               COALESCE((
+                   SELECT SUM(pp.unit_price * pp.quantity) FROM post_products pp WHERE pp.post_id = p.id
+               ), 0) AS cost,
+               COALESCE((
+                   SELECT f.fee FROM freight_logs f WHERE f.track_no = p.waybill_no ORDER BY f.id DESC LIMIT 1
+               ), 0) AS freight
+        FROM posts p
+        INNER JOIN users u ON u.id = p.author_id
+        WHERE ' . implode(' AND ', $conditions) . '
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT ' . (int) $limit;
+
+    $stmt = db()->prepare($sql);
+    $stmt->execute($params);
+
+    $rows = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $received = (float) $row['received_amount'];
+        $cost = (float) $row['cost'];
+        $freight = (float) $row['freight'];
+
+        $rows[] = [
+            'id' => (int) $row['id'],
+            'order_no' => (string) ($row['order_no'] ?? ''),
+            'waybill_no' => (string) ($row['waybill_no'] ?? ''),
+            'author_id' => (int) $row['author_id'],
+            'author_name' => (string) $row['author_name'],
+            'created_at' => (string) $row['created_at'],
+            'received' => $received,
+            'cost' => $cost,
+            'freight' => $freight,
+            'profit' => $received - $cost - $freight,
+        ];
+    }
+
+    return $rows;
+}
+
 /**
  * 批量取多个 Post 的图片，避免列表页逐条查询（N+1）。
  */
@@ -781,7 +912,6 @@ function get_images_for_posts(array $postIds): array
     if (!$postIds) {
         return [];
     }
-
     $placeholders = implode(',', array_fill(0, count($postIds), '?'));
     $stmt = db()->prepare("SELECT * FROM post_images WHERE post_id IN ($placeholders) ORDER BY sort_order ASC, id ASC");
     $stmt->execute($postIds);
