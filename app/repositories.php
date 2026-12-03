@@ -1085,6 +1085,15 @@ function set_comment_flags(int $commentId, int $isOrdered, int $isPicked): void
     ]);
 }
 
+/**
+ * 删除一条待办（注释）。
+ */
+function delete_comment(int $commentId): void
+{
+    $stmt = db()->prepare('DELETE FROM post_comments WHERE id = :id');
+    $stmt->execute(['id' => $commentId]);
+}
+
 function list_comments_by_status(bool $isDone, string $keyword = ''): array
 {
     $conditions = ['c.is_picked = :is_picked', 'p.deleted_at IS NULL'];

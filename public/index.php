@@ -564,6 +564,14 @@ function render_footer(): void
             statusId: 'quick-image-status'
         });
 
+        // 编辑页：同样支持粘贴/选择图片预览
+        initPasteAndUpload({
+            textareaId: 'edit-product-lines',
+            fileInputId: 'edit-images-input',
+            previewBoxId: 'edit-image-preview-box',
+            statusId: 'edit-images-input-status'
+        });
+
         // 标签下拉框切换 (创建框)
         function toggleTagPopover(btn) {
             const container = btn.closest('.tag-select-container');
@@ -701,6 +709,7 @@ function render_footer(): void
                                 </label>
                             </div>
                             <span class="card-comment-text">${data.comment.content.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</span>
+                            <button type="button" class="card-comment-delete" title="删除该待办" onclick="deleteCardComment(this, ${data.comment.id}, ${postId})">✕</button>
                         `;
                         list.appendChild(row);
                     }
@@ -757,6 +766,63 @@ function render_footer(): void
                 console.error('切换注释状态失败', err);
             }
         }
+
+        // 删除卡片下的待办（注释）：确认后无刷新移除
+        window.deleteCardComment = function (btn, commentId, postId) {
+            if (!window.confirm('确认删除这条待办吗？删除后不可恢复。')) {
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append('_token', '<?= h(csrf_token()) ?>');
+            formData.append('comment_id', commentId);
+
+            btn.disabled = true;
+            fetch('/?route=comment-delete', {
+                method: 'POST',
+                headers: {
+                    'Accept': 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest'
+                },
+                body: formData
+            })
+            .then(function (resp) { return resp.json(); })
+            .then(function (data) {
+                if (!data.success) {
+                    btn.disabled = false;
+                    alert(data.message || '删除失败');
+                    return;
+                }
+
+                const row = btn.closest('.card-comment-row');
+                if (row) {
+                    row.remove();
+                }
+
+                const list = document.getElementById('card-comment-list-' + postId);
+                if (list && !list.querySelector('.card-comment-row')) {
+                    list.style.display = 'none';
+                }
+
+                // 更新卡片右上角评论数
+                const card = document.getElementById('memo-card-' + postId);
+                if (card) {
+                    const countLink = card.querySelector('.memo-header-ops a[title="详情"]');
+                    if (countLink) {
+                        const current = parseInt((countLink.textContent || '').replace(/[^\d]/g, ''), 10) || 0;
+                        countLink.textContent = '💬 ' + Math.max(0, current - 1);
+                    }
+                }
+
+                if (typeof window.refreshPendingCount === 'function') {
+                    window.refreshPendingCount();
+                }
+            })
+            .catch(function () {
+                btn.disabled = false;
+                alert('删除失败，请重试');
+            });
+        };
 
         // 切换弹出菜单
         function toggleReactionMenu(btn) {
@@ -942,6 +1008,80 @@ function render_footer(): void
                 }
             });
         });
+
+        /**
+         * 产品明细输入框：单输入框 + 每行行首标签。
+         * allowNotes=true 时空行之后算备注（发布页）；false 时每行都算产品（编辑页）。
+         */
+        window.initProductLines = function (inputId, labelsId, allowNotes) {
+            var input = document.getElementById(inputId);
+            var labelBox = document.getElementById(labelsId);
+            if (!input || !labelBox) {
+                return;
+            }
+
+            function syncHeight() {
+                input.style.height = 'auto';
+                input.style.height = Math.max(input.scrollHeight, 30) + 'px';
+            }
+
+            function refresh() {
+                var value = input.value;
+                var lines = value.split('\n');
+
+                var blankIndex = -1;
+                if (allowNotes && value !== '') {
+                    for (var i = 0; i < lines.length; i++) {
+                        if (lines[i].trim() === '') {
+                            blankIndex = i;
+                            break;
+                        }
+                    }
+                }
+
+                var html = '';
+                var productIndex = 0;
+                for (var j = 0; j < lines.length; j++) {
+                    var label = '';
+                    var cls = 'product-line-label';
+
+                    if (allowNotes) {
+                        if (blankIndex === -1 || j < blankIndex) {
+                            productIndex++;
+                            label = '产品' + productIndex;
+                        } else if (j === blankIndex) {
+                            label = '—';
+                            cls += ' is-separator';
+                        } else {
+                            label = '备注';
+                            cls += ' is-note';
+                        }
+                    } else if (lines[j].trim() === '') {
+                        label = '—';
+                        cls += ' is-separator';
+                    } else {
+                        productIndex++;
+                        label = '产品' + productIndex;
+                    }
+
+                    html += '<span class="' + cls + '">' + label + '</span>';
+                }
+
+                labelBox.innerHTML = html;
+                syncHeight();
+            }
+
+            input.addEventListener('input', refresh);
+            input.addEventListener('keydown', function (event) {
+                if (event.key === 'Enter') {
+                    setTimeout(refresh, 0);
+                }
+            });
+            refresh();
+        };
+
+        initProductLines('product-lines-input', 'product-line-labels', true);
+        initProductLines('edit-product-lines', 'edit-product-line-labels', false);
     </script>
 
     <div id="image-lightbox" class="lightbox" hidden>
@@ -1168,6 +1308,7 @@ function render_post_card(array $post, array $user): void
                         </label>
                     </div>
                     <span class="card-comment-text"><?= h($cmt['content']) ?></span>
+                    <button type="button" class="card-comment-delete" title="删除该待办" onclick="deleteCardComment(this, <?= (int) $cmt['id'] ?>, <?= (int) $post['id'] ?>)">✕</button>
                 </div>
             <?php endforeach; ?>
         </div>
@@ -1506,13 +1647,35 @@ if ($route === 'post-update' && is_post_request()) {
         redirect('/?route=posts');
     }
 
-    // 正文由产品/备注生成，编辑时不再修改，保持原值
-    $content = (string) ($post['content'] ?? '');
+    // 正文由产品/备注生成，编辑时按最新内容重新生成，保持搜索/推送一致
     $orderNo = trim((string) ($_POST['order_no'] ?? ''));
     $waybillNo = trim((string) ($_POST['waybill_no'] ?? ''));
     $rawReceivedAmount = trim((string) ($_POST['received_amount'] ?? ''));
-    $notes = trim((string) ($_POST['notes'] ?? ''));
     $removeImageIds = array_map('intval', $_POST['remove_image_ids'] ?? []);
+
+    // 产品 + 备注：与发布页同一个输入框解析（产品每行一款，空行之后是备注）
+    $linesSubmitted = isset($_POST['product_lines']);
+    $parsedEditLines = $linesSubmitted
+        ? parse_product_lines((string) $_POST['product_lines'])
+        : ['products' => [], 'notes' => (string) ($post['notes'] ?? '')];
+
+    $notes = $parsedEditLines['notes'];
+    $products = [];
+    if ($linesSubmitted) {
+        // 同名产品保留原来的单价 / 数量
+        $existingProducts = [];
+        foreach (get_post_products($postId) as $existingProduct) {
+            $existingProducts[(string) $existingProduct['name']] = $existingProduct;
+        }
+        foreach ($parsedEditLines['products'] as $parsedProduct) {
+            $productName = (string) $parsedProduct['name'];
+            $products[] = [
+                'name' => $productName,
+                'unit_price' => isset($existingProducts[$productName]) ? max(0, (float) $existingProducts[$productName]['unit_price']) : 0,
+                'quantity' => isset($existingProducts[$productName]) ? max(0, (float) $existingProducts[$productName]['quantity']) : 0,
+            ];
+        }
+    }
 
     if ($rawReceivedAmount === '' || !is_numeric($rawReceivedAmount)) {
         flash('error', '请填写实收金额');
@@ -1520,9 +1683,16 @@ if ($route === 'post-update' && is_post_request()) {
     }
     $receivedAmount = (float) $rawReceivedAmount;
 
+    $content = $linesSubmitted
+        ? ($products ? implode('、', array_column($products, 'name')) : $notes)
+        : (string) ($post['content'] ?? '');
+
     try {
         $newImages = store_uploaded_images($_FILES['images'] ?? []);
         update_post_record($postId, $content, $orderNo, $waybillNo, $receivedAmount, $notes, $newImages, $removeImageIds);
+        if ($linesSubmitted) {
+            replace_post_products($postId, $products);
+        }
         flash('success', '订货记录已更新');
         redirect_then('/?route=post-view&id=' . $postId, static function () use ($postId): void {
             dispatch_post_webhook('post.updated', $postId);
@@ -1764,6 +1934,47 @@ if ($route === 'comment-manufacturer' && is_post_request()) {
     redirect('/?route=pending-comments');
 }
 
+// 删除一条待办（注释）：本人或管理员
+if ($route === 'comment-delete' && is_post_request()) {
+    $user = require_login();
+    verify_csrf();
+
+    $commentId = (int) ($_POST['comment_id'] ?? 0);
+    $comment = find_comment_by_id($commentId);
+    $isAjax = !empty($_SERVER['HTTP_X_REQUESTED_WITH']) || (isset($_SERVER['HTTP_ACCEPT']) && strpos($_SERVER['HTTP_ACCEPT'], 'application/json') !== false);
+
+    if (!$comment) {
+        if ($isAjax) {
+            header('Content-Type: application/json');
+            echo json_encode(['success' => false, 'message' => '待办事项不存在']);
+            exit;
+        }
+        flash('error', '待办事项不存在');
+        redirect('/?route=pending-comments');
+    }
+
+    if ((int) $comment['user_id'] !== (int) $user['id'] && !is_admin()) {
+        if ($isAjax) {
+            header('Content-Type: application/json');
+            echo json_encode(['success' => false, 'message' => '无权删除该待办']);
+            exit;
+        }
+        flash('error', '无权删除该待办');
+        redirect('/?route=pending-comments');
+    }
+
+    delete_comment($commentId);
+
+    if ($isAjax) {
+        header('Content-Type: application/json');
+        echo json_encode(['success' => true, 'comment_id' => $commentId]);
+        exit;
+    }
+
+    flash('success', '待办已删除');
+    redirect('/?route=pending-comments');
+}
+
 if ($route === 'login') {
     render_header('登录');
     ?>
@@ -1984,65 +2195,6 @@ if ($route === 'posts' || $route === 'my-posts' || $route === 'recycle-bin') {
                 </div>
             </form>
         </div>
-        <script>
-            // 产品明细：单输入框 + 每行行首标签（产品1、产品2…；空行之后是备注）
-            (function () {
-                var input = document.getElementById('product-lines-input');
-                var labelBox = document.getElementById('product-line-labels');
-                if (!input || !labelBox) {
-                    return;
-                }
-
-                function syncHeight() {
-                    input.style.height = 'auto';
-                    input.style.height = Math.max(input.scrollHeight, 30) + 'px';
-                }
-
-                function refresh() {
-                    var value = input.value;
-                    var lines = value.split('\n');
-                    var blankIndex = -1;
-                    // 空输入时默认就是「产品1」，不把第一行当成隔行
-                    if (value !== '') {
-                        for (var i = 0; i < lines.length; i++) {
-                            if (lines[i].trim() === '') {
-                                blankIndex = i;
-                                break;
-                            }
-                        }
-                    }
-
-                    var html = '';
-                    var productIndex = 0;
-                    for (var j = 0; j < lines.length; j++) {
-                        var label = '';
-                        var cls = 'product-line-label';
-                        if (blankIndex === -1 || j < blankIndex) {
-                            productIndex++;
-                            label = '产品' + productIndex;
-                        } else if (j === blankIndex) {
-                            label = '—';
-                            cls += ' is-separator';
-                        } else {
-                            label = '备注';
-                            cls += ' is-note';
-                        }
-                        html += '<span class="' + cls + '">' + label + '</span>';
-                    }
-                    labelBox.innerHTML = html;
-                    syncHeight();
-                }
-
-                input.addEventListener('input', refresh);
-                input.addEventListener('keydown', function (event) {
-                    if (event.key === 'Enter') {
-                        // 交给浏览器插入换行，再刷新标签
-                        setTimeout(refresh, 0);
-                    }
-                });
-                refresh();
-            })();
-        </script>
     <?php endif; ?>
 
     <!-- 记录流 -->
@@ -2070,7 +2222,7 @@ if ($route === 'posts' || $route === 'my-posts' || $route === 'recycle-bin') {
     exit;
 }
 
-// ==================== 编辑订货单 ====================
+// ==================== 编辑订货单（与发布页同一套体验） ====================
 if ($route === 'post-edit') {
     $postId = (int) ($_GET['id'] ?? 0);
     $post = find_post_by_id($postId);
@@ -2080,63 +2232,93 @@ if ($route === 'post-edit') {
     }
 
     $images = get_post_images($postId);
+    $editProducts = get_post_products($postId);
+    $editNotes = (string) ($post['notes'] ?? '');
+
+    // 回填到单输入框：产品每行一款，空一行之后是备注
+    $editProductValue = implode("\n", array_column($editProducts, 'name'));
+    if ($editNotes !== '') {
+        $editProductValue = ($editProductValue !== '' ? $editProductValue . "\n\n" : '') . $editNotes;
+    }
+
     render_header('编辑订货记录', $user);
     ?>
-    <div class="panel-card">
-        <h2 class="panel-title">✏️ 编辑订货记录 #<?= (int) $post['id'] ?></h2>
-        <form method="post" action="/?route=post-update" enctype="multipart/form-data" onsubmit="return guardDoubleSubmit(event)">
+    <div class="memo-editor-card">
+        <form method="post" action="/?route=post-update" enctype="multipart/form-data" id="edit-post-form" onsubmit="return guardDoubleSubmit(event)">
             <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
             <input type="hidden" name="id" value="<?= (int) $post['id'] ?>">
 
-            <div class="order-meta-grid">
-                <label class="order-meta-field">
-                    <span class="order-meta-label">订单号</span>
-                    <input type="text" name="order_no" class="form-control" value="<?= h((string) ($post['order_no'] ?? '')) ?>" placeholder="选填">
-                </label>
-                <label class="order-meta-field">
-                    <span class="order-meta-label">运单号</span>
-                    <input type="text" name="waybill_no" class="form-control" value="<?= h((string) ($post['waybill_no'] ?? '')) ?>" placeholder="选填">
-                </label>
-                <label class="order-meta-field">
-                    <span class="order-meta-label">实收金额 <em class="required-mark">*</em></span>
-                    <input type="number" name="received_amount" step="0.01" min="0" class="form-control" value="<?= h((string) ($post['received_amount'] ?? '0')) ?>" required>
-                </label>
-            </div>
+            <div class="memo-editor-body">
+                <div class="order-meta-grid">
+                    <label class="order-meta-field">
+                        <span class="order-meta-label">订单号</span>
+                        <input type="text" name="order_no" class="form-control" value="<?= h((string) ($post['order_no'] ?? '')) ?>" placeholder="选填">
+                    </label>
+                    <label class="order-meta-field">
+                        <span class="order-meta-label">运单号</span>
+                        <input type="text" name="waybill_no" class="form-control" value="<?= h((string) ($post['waybill_no'] ?? '')) ?>" placeholder="选填">
+                    </label>
+                    <label class="order-meta-field">
+                        <span class="order-meta-label">实收金额 <em class="required-mark">*</em></span>
+                        <input type="number" name="received_amount" step="0.01" min="0" class="form-control" value="<?= h((string) ($post['received_amount'] ?? '0')) ?>" required>
+                    </label>
+                </div>
 
-            <div class="form-group">
-                <label>备注</label>
-                <textarea name="notes" class="form-control" rows="3" placeholder="选填"><?= h((string) ($post['notes'] ?? '')) ?></textarea>
+                <div class="product-lines">
+                    <div class="product-line-labels" id="edit-product-line-labels" aria-hidden="true"></div>
+                    <textarea id="edit-product-lines" name="product_lines" class="product-lines-input" rows="1"
+                              placeholder="每行一款产品；空一行之后的文字算备注（回车加一行）" autocomplete="off"><?= h($editProductValue) ?></textarea>
+                </div>
             </div>
 
             <?php if ($images): ?>
-                <div class="form-group">
-                    <label>现有图片（勾选将删除）</label>
-                    <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px;">
-                        <?php foreach ($images as $image): ?>
-                            <div style="border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 6px; text-align: center;">
-                                <img src="<?= h(image_url($image['file_path'])) ?>" alt="" style="width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px;">
-                                <label style="font-size: 11.5px; color: var(--danger); margin-top: 4px; display: flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer;">
-                                    <input type="checkbox" name="remove_image_ids[]" value="<?= (int) $image['id'] ?>"> 删除图片
-                                </label>
-                            </div>
-                        <?php endforeach; ?>
-                    </div>
+                <div class="memo-upload-previews" id="edit-existing-images">
+                    <?php foreach ($images as $image): ?>
+                        <div class="memo-preview-item" data-image-id="<?= (int) $image['id'] ?>">
+                            <img src="<?= h(image_url($image['file_path'])) ?>" alt="<?= h($image['original_name']) ?>">
+                            <button type="button" class="memo-preview-remove" title="删除此图片" onclick="removeExistingImage(this)">✕</button>
+                        </div>
+                    <?php endforeach; ?>
                 </div>
             <?php endif; ?>
 
-            <div class="form-group">
-                <label>追加图片附件 (支持选择文件或在上方内容中直接 Ctrl+V 粘贴截图)</label>
-                <div class="memo-upload-previews" id="edit-image-preview-box" style="display: none; margin-bottom: 8px;"></div>
-                <input type="file" id="edit-images-input" name="images[]" multiple accept="image/*" class="form-control">
-                <div style="font-size: 12px; color: var(--text-subtle); margin-top: 4px;" id="edit-images-input-status"></div>
-            </div>
+            <div class="memo-upload-previews" id="edit-image-preview-box" style="display: none;"></div>
 
-            <div style="margin-top: 20px; display: flex; gap: 10px;">
-                <button class="btn-primary" type="submit">保存修改</button>
-                <a href="/?route=post-view&id=<?= (int) $post['id'] ?>" class="tool-btn" style="padding: 7px 16px;">返回详情</a>
+            <div class="memo-editor-footer">
+                <div class="editor-tools">
+                    <label class="tool-btn" title="上传或粘贴图片">
+                        <span>📎 图片</span>
+                        <input type="file" id="edit-images-input" name="images[]" multiple accept="image/*" style="display: none;">
+                    </label>
+                    <span id="edit-images-input-status" style="font-size: 12px; color: var(--primary);"></span>
+                </div>
+
+                <div class="editor-action" style="display: flex; align-items: center; gap: 8px;">
+                    <a href="/?route=post-view&id=<?= (int) $post['id'] ?>" class="tool-btn">取消</a>
+                    <button class="btn-primary" type="submit">保存修改</button>
+                </div>
             </div>
         </form>
     </div>
+    <script>
+        // 删除已有图片：点右上角 ✕，提交时带上 remove_image_ids[]
+        window.removeExistingImage = function (btn) {
+            var item = btn.closest('.memo-preview-item');
+            if (!item) {
+                return;
+            }
+            var imageId = item.getAttribute('data-image-id');
+            var form = document.getElementById('edit-post-form');
+            if (imageId && form) {
+                var hidden = document.createElement('input');
+                hidden.type = 'hidden';
+                hidden.name = 'remove_image_ids[]';
+                hidden.value = imageId;
+                form.appendChild(hidden);
+            }
+            item.remove();
+        };
+    </script>
     <?php
     render_footer();
     exit;

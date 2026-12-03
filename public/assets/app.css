@@ -1165,6 +1165,11 @@ button, input, select, textarea {
     box-shadow: none;
 }
 
+.product-lines-input[readonly] {
+    color: var(--text-muted);
+    cursor: default;
+}
+
 .memo-header-ops {
     display: flex;
     align-items: center;
@@ -1904,6 +1909,29 @@ button, input, select, textarea {
     opacity: 0.55;
 }
 
+/* 卡片下待办行右侧的删除按钮 */
+.card-comment-delete {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border: none;
+    background: transparent;
+    border-radius: 4px;
+    color: var(--text-subtle);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.card-comment-delete:hover {
+    background: var(--danger-light);
+    color: var(--danger);
+}
+
 /* Secondary Pages (Users, Webhooks, Tags, etc.) */
 .panel-card {
     background: var(--bg-card);
@@ -2108,6 +2136,16 @@ button, input, select, textarea {
     }
     .app-main {
         padding: 14px 12px 60px;
+    }
+
+    /* 手机端产品表只保留「产品」列，隐藏单价 / 数量 / 小计 / 合计 */
+    .product-table th:nth-child(n+2),
+    .product-table td:nth-child(n+2) {
+        display: none;
+    }
+
+    .product-table tfoot {
+        display: none;
     }
 }
 
