@@ -65,7 +65,7 @@ function render_memos_sidebar(?array $user, array $queryParams): void
         <form method="get" action="/" class="search-form <?= $showMobileSearch ? '' : 'search-form-hide-mobile' ?>">
             <input type="hidden" name="route" value="<?= h($filterRoute) ?>">
             <span class="search-icon">🔍</span>
-            <input type="text" name="keyword" class="search-input" value="<?= h($currentKeyword) ?>" placeholder="搜索订货记录...">
+            <input type="text" name="keyword" class="search-input" value="<?= h($currentKeyword) ?>" placeholder="搜索内容 / 订单号 / 运单号 / 金额…">
         </form>
 
         <!-- 独立月历组件区 (手机端通过日历按钮弹出/收起，PC端常驻显示) -->
@@ -133,17 +133,17 @@ function render_memos_sidebar(?array $user, array $queryParams): void
                         <span class="icon">✅</span> 待办事项
                     </a>
                 <?php endif; ?>
-                <a class="nav-item <?= ($activeRoute === 'recycle-bin' && !$isPendingSelected) ? 'active' : '' ?>" href="/?route=recycle-bin">
+                <a class="nav-item <?= $activeRoute === 'recycle-bin' && !$isPendingSelected ? 'active' : '' ?>" href="/?route=recycle-bin">
                     <span class="icon">🗑️</span> 回收站
                 </a>
-                <a class="nav-item <?= $activeRoute === 'freight' ? 'active' : '' ?>" href="/?route=freight">
-                    <span class="icon">🚚</span> 运费录入
-                </a>
                 <?php if ($isAdminViewer): ?>
-                    <a class="nav-item <?= in_array($activeRoute, ['freight-report'], true) ? 'active' : '' ?>" href="/?route=freight-report">
-                        <span class="icon">📊</span> 运费报表
+                    <a class="nav-item <?= $activeRoute === 'freight' ? 'active' : '' ?>" href="/?route=freight">
+                        <span class="icon">🚚</span> 运费录入
                     </a>
                 <?php endif; ?>
+                <a class="nav-item <?= in_array($activeRoute, ['freight-report'], true) ? 'active' : '' ?>" href="/?route=freight-report">
+                    <span class="icon">📊</span> 运费报表
+                </a>
                 <a class="nav-item <?= $activeRoute === 'profit-report' ? 'active' : '' ?>" href="/?route=profit-report">
                     <span class="icon">📈</span> 利润统计
                 </a>
@@ -1011,9 +1011,9 @@ function render_footer(): void
 
         /**
          * 产品明细输入框：单输入框 + 每行行首标签。
-         * allowNotes=true 时空行之后算备注（发布页）；false 时每行都算产品（编辑页）。
+         * 空行之前每行算一款产品，空行之后的文字算备注（发布页与编辑页一致）。
          */
-        window.initProductLines = function (inputId, labelsId, allowNotes) {
+        window.initProductLines = function (inputId, labelsId) {
             var input = document.getElementById(inputId);
             var labelBox = document.getElementById(labelsId);
             if (!input || !labelBox) {
@@ -1029,8 +1029,9 @@ function render_footer(): void
                 var value = input.value;
                 var lines = value.split('\n');
 
+                // 第一个空行 = 分隔行；空输入时默认还是「产品1」
                 var blankIndex = -1;
-                if (allowNotes && value !== '') {
+                if (value !== '') {
                     for (var i = 0; i < lines.length; i++) {
                         if (lines[i].trim() === '') {
                             blankIndex = i;
@@ -1045,23 +1046,15 @@ function render_footer(): void
                     var label = '';
                     var cls = 'product-line-label';
 
-                    if (allowNotes) {
-                        if (blankIndex === -1 || j < blankIndex) {
-                            productIndex++;
-                            label = '产品' + productIndex;
-                        } else if (j === blankIndex) {
-                            label = '—';
-                            cls += ' is-separator';
-                        } else {
-                            label = '备注';
-                            cls += ' is-note';
-                        }
-                    } else if (lines[j].trim() === '') {
+                    if (blankIndex === -1 || j < blankIndex) {
+                        productIndex++;
+                        label = '产品' + productIndex;
+                    } else if (j === blankIndex) {
                         label = '—';
                         cls += ' is-separator';
                     } else {
-                        productIndex++;
-                        label = '产品' + productIndex;
+                        label = '备注';
+                        cls += ' is-note';
                     }
 
                     html += '<span class="' + cls + '">' + label + '</span>';
@@ -1080,8 +1073,8 @@ function render_footer(): void
             refresh();
         };
 
-        initProductLines('product-lines-input', 'product-line-labels', true);
-        initProductLines('edit-product-lines', 'edit-product-line-labels', false);
+        initProductLines('product-lines-input', 'product-line-labels');
+        initProductLines('edit-product-lines', 'edit-product-line-labels');
     </script>
 
     <div id="image-lightbox" class="lightbox" hidden>
@@ -1659,20 +1652,25 @@ if ($route === 'post-update' && is_post_request()) {
         ? parse_product_lines((string) $_POST['product_lines'])
         : ['products' => [], 'notes' => (string) ($post['notes'] ?? '')];
 
+    $existingProducts = get_post_products($postId);
+    $existingProductNames = array_map(static function ($product) {
+        return (string) $product['name'];
+    }, $existingProducts);
+
     $notes = $parsedEditLines['notes'];
     $products = [];
     if ($linesSubmitted) {
         // 同名产品保留原来的单价 / 数量
-        $existingProducts = [];
-        foreach (get_post_products($postId) as $existingProduct) {
-            $existingProducts[(string) $existingProduct['name']] = $existingProduct;
+        $existingByName = [];
+        foreach ($existingProducts as $existingProduct) {
+            $existingByName[(string) $existingProduct['name']] = $existingProduct;
         }
         foreach ($parsedEditLines['products'] as $parsedProduct) {
             $productName = (string) $parsedProduct['name'];
             $products[] = [
                 'name' => $productName,
-                'unit_price' => isset($existingProducts[$productName]) ? max(0, (float) $existingProducts[$productName]['unit_price']) : 0,
-                'quantity' => isset($existingProducts[$productName]) ? max(0, (float) $existingProducts[$productName]['quantity']) : 0,
+                'unit_price' => isset($existingByName[$productName]) ? max(0, (float) $existingByName[$productName]['unit_price']) : 0,
+                'quantity' => isset($existingByName[$productName]) ? max(0, (float) $existingByName[$productName]['quantity']) : 0,
             ];
         }
     }
@@ -1687,16 +1685,30 @@ if ($route === 'post-update' && is_post_request()) {
         ? ($products ? implode('、', array_column($products, 'name')) : $notes)
         : (string) ($post['content'] ?? '');
 
+    // 只有「商品信息 / 备注 / 图片」变化才刷新 updated_at（触发置顶排序）并推送 Webhook；
+    // 订单号 / 运单号 / 实收金额 / 成本 等改动既不排序也不通知
+    $productsChanged = $linesSubmitted && array_column($products, 'name') !== $existingProductNames;
+    $notesChanged = $notes !== (string) ($post['notes'] ?? '');
+
     try {
         $newImages = store_uploaded_images($_FILES['images'] ?? []);
-        update_post_record($postId, $content, $orderNo, $waybillNo, $receivedAmount, $notes, $newImages, $removeImageIds);
+        $imagesChanged = !empty($newImages) || !empty($removeImageIds);
+        $contentChanged = $productsChanged || $notesChanged || $imagesChanged;
+
+        update_post_record($postId, $content, $orderNo, $waybillNo, $receivedAmount, $notes, $newImages, $removeImageIds, $contentChanged);
         if ($linesSubmitted) {
             replace_post_products($postId, $products);
         }
         flash('success', '订货记录已更新');
-        redirect_then('/?route=post-view&id=' . $postId, static function () use ($postId): void {
-            dispatch_post_webhook('post.updated', $postId);
-        });
+
+        // 排序与通知用同一判定：商品 / 备注 / 图片变化
+        if ($contentChanged) {
+            redirect_then('/?route=post-view&id=' . $postId, static function () use ($postId): void {
+                dispatch_post_webhook('post.updated', $postId);
+            });
+        }
+
+        redirect('/?route=post-view&id=' . $postId);
     } catch (Throwable $e) {
         flash('error', $e->getMessage());
         redirect('/?route=post-edit&id=' . $postId);
@@ -3007,6 +3019,8 @@ if ($route === 'profit-report') {
 
 // ==================== 运费录入（融合原「运费统计系统」，UI 与原项目一致） ====================
 if ($route === 'freight') {
+    require_admin();
+
     $freightTodayStats = freight_stats(today(), today());
 
     render_header('运费录入', $user);
@@ -3330,6 +3344,8 @@ if ($route === 'freight') {
 
 // 今日运费统计 + 最近 3 条（录入后局部刷新）
 if ($route === 'freight-today') {
+    require_admin();
+
     $stats = freight_stats(today(), today());
     $recent = list_freight_logs('', '', '', 3);
 
@@ -3353,6 +3369,7 @@ if ($route === 'freight-today') {
 // 保存一条运费
 if ($route === 'freight-save' && is_post_request()) {
     $user = require_login();
+    require_admin();
     verify_csrf();
 
     $trackNo = trim((string) ($_POST['track_no'] ?? ''));
@@ -3391,8 +3408,6 @@ if ($route === 'freight-save' && is_post_request()) {
 
 // 运费报表
 if ($route === 'freight-report') {
-    require_admin();
-
     $startDate = trim((string) ($_GET['start_date'] ?? ''));
     $endDate = trim((string) ($_GET['end_date'] ?? ''));
     $trackNo = trim((string) ($_GET['track_no'] ?? ''));
@@ -3402,8 +3417,11 @@ if ($route === 'freight-report') {
         $endDate = today();
     }
 
-    $stats = freight_stats($startDate, $endDate, $trackNo);
-    $logs = list_freight_logs($startDate, $endDate, $trackNo, 200);
+    // 普通用户只看到「与自己订单运单号匹配」的运费记录；管理员看全部
+    $freightScopeUserId = is_admin() ? null : (int) $user['id'];
+
+    $stats = freight_stats($startDate, $endDate, $trackNo, $freightScopeUserId);
+    $logs = list_freight_logs($startDate, $endDate, $trackNo, 200, $freightScopeUserId);
 
     // 快捷时间段：本月 / 上月
     $freightThisMonthStart = date('Y-m-01');
@@ -3472,21 +3490,26 @@ if ($route === 'freight-report') {
                 </tbody>
             </table>
         </div>
-        <div class="freight-table-note">最多显示最近 200 条；合计按当前筛选条件统计。</div>
+        <div class="freight-table-note">
+            最多显示最近 200 条；合计按当前筛选条件统计。
+            <?php if ($freightScopeUserId !== null): ?>仅显示与你订单（运单号匹配）关联的运费记录。<?php endif; ?>
+        </div>
     </div>
 
-    <div class="panel-card">
-        <h3 class="panel-title" style="font-size: 15px;">📥 批量导入（CSV）</h3>
-        <form method="post" action="/?route=freight-import" enctype="multipart/form-data">
-            <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
-            <div class="form-group">
-                <label>CSV 文件（第一行表头，列顺序：运单号, 运费, 录入时间）</label>
-                <input type="file" name="csv" accept=".csv,text/csv" class="form-control" required>
-                <div class="form-hint">运单号重复的行会自动跳过；物流商按运单号自动识别。</div>
-            </div>
-            <button class="btn-primary" type="submit">开始导入</button>
-        </form>
-    </div>
+    <?php if (is_admin()): ?>
+        <div class="panel-card">
+            <h3 class="panel-title" style="font-size: 15px;">📥 批量导入（CSV）</h3>
+            <form method="post" action="/?route=freight-import" enctype="multipart/form-data">
+                <input type="hidden" name="_token" value="<?= h(csrf_token()) ?>">
+                <div class="form-group">
+                    <label>CSV 文件（第一行表头，列顺序：运单号, 运费, 录入时间）</label>
+                    <input type="file" name="csv" accept=".csv,text/csv" class="form-control" required>
+                    <div class="form-hint">运单号重复的行会自动跳过；物流商按运单号自动识别。</div>
+                </div>
+                <button class="btn-primary" type="submit">开始导入</button>
+            </form>
+        </div>
+    <?php endif; ?>
     <?php
     render_footer();
     exit;

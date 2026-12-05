@@ -276,27 +276,33 @@ function create_post(int $authorId, string $content, string $orderNo, string $wa
     }
 }
 
-function update_post_record(int $postId, string $content, string $orderNo, string $waybillNo, float $receivedAmount, string $notes, array $newImages, array $removeImageIds = []): void
+/**
+ * 更新订单。$touchUpdatedAt=false 时不刷新 updated_at（不触发列表重新排序）。
+ */
+function update_post_record(int $postId, string $content, string $orderNo, string $waybillNo, float $receivedAmount, string $notes, array $newImages, array $removeImageIds = [], bool $touchUpdatedAt = true): void
 {
     $pdo = db();
     $pdo->beginTransaction();
 
     try {
-        $stmt = $pdo->prepare(
-            'UPDATE posts
-             SET content = :content, order_no = :order_no, waybill_no = :waybill_no,
-                 received_amount = :received_amount, notes = :notes, updated_at = :updated_at
-             WHERE id = :id'
-        );
-        $stmt->execute([
+        $fields = 'content = :content, order_no = :order_no, waybill_no = :waybill_no,
+                   received_amount = :received_amount, notes = :notes';
+        $params = [
             'id' => $postId,
             'content' => trim($content),
             'order_no' => trim($orderNo) !== '' ? trim($orderNo) : null,
             'waybill_no' => trim($waybillNo) !== '' ? trim($waybillNo) : null,
             'received_amount' => max(0, $receivedAmount),
             'notes' => trim($notes) !== '' ? trim($notes) : null,
-            'updated_at' => now(),
-        ]);
+        ];
+
+        if ($touchUpdatedAt) {
+            $fields .= ', updated_at = :updated_at';
+            $params['updated_at'] = now();
+        }
+
+        $stmt = $pdo->prepare('UPDATE posts SET ' . $fields . ' WHERE id = :id');
+        $stmt->execute($params);
 
         if ($removeImageIds) {
             $placeholders = implode(',', array_fill(0, count($removeImageIds), '?'));
@@ -452,12 +458,25 @@ function list_posts(array $filters, string $scope, int $currentUserId, bool $inc
     }
 
     if (!empty($filters['keyword'])) {
-        $conditions[] = '(p.content LIKE :keyword OR u.display_name LIKE :keyword OR EXISTS (
-            SELECT 1
-            FROM post_tags pt2
-            INNER JOIN tags t2 ON t2.id = pt2.tag_id
-            WHERE pt2.post_id = p.id AND t2.name LIKE :keyword
-        ))';
+        // 搜索范围：正文 / 备注 / 订单号 / 运单号 / 实收金额 / 作者 / 标签 / 产品名
+        $conditions[] = '(p.content LIKE :keyword
+            OR p.notes LIKE :keyword
+            OR p.order_no LIKE :keyword
+            OR p.waybill_no LIKE :keyword
+            OR CAST(p.received_amount AS TEXT) LIKE :keyword
+            OR u.display_name LIKE :keyword
+            OR EXISTS (
+                SELECT 1
+                FROM post_tags pt2
+                INNER JOIN tags t2 ON t2.id = pt2.tag_id
+                WHERE pt2.post_id = p.id AND t2.name LIKE :keyword
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM post_products pp
+                WHERE pp.post_id = p.id AND pp.name LIKE :keyword
+            )
+        )';
         $params['keyword'] = '%' . trim($filters['keyword']) . '%';
     }
 
@@ -657,31 +676,42 @@ function create_freight_log(string $trackNo, float $fee, ?string $createdAt = nu
 
 /**
  * 构造运费查询条件（报表与统计共用）。
+ * $onlyUserId 不为空时，只保留与该业务员订单运单号匹配的运费记录。
  */
-function freight_query_parts(string $startDate, string $endDate, string $trackNo): array
+function freight_query_parts(string $startDate, string $endDate, string $trackNo, ?int $onlyUserId = null): array
 {
     $conditions = [];
     $params = [];
 
     if (trim($startDate) !== '') {
-        $conditions[] = 'created_at >= :start_date';
+        $conditions[] = 'freight_logs.created_at >= :start_date';
         $params['start_date'] = trim($startDate) . ' 00:00:00';
     }
     if (trim($endDate) !== '') {
-        $conditions[] = 'created_at <= :end_date';
+        $conditions[] = 'freight_logs.created_at <= :end_date';
         $params['end_date'] = trim($endDate) . ' 23:59:59';
     }
     if (trim($trackNo) !== '') {
-        $conditions[] = 'track_no LIKE :track_no';
+        $conditions[] = 'freight_logs.track_no LIKE :track_no';
         $params['track_no'] = '%' . trim($trackNo) . '%';
+    }
+    if ($onlyUserId !== null && $onlyUserId > 0) {
+        // 只显示「该业务员的订单用到的运单号」对应的运费记录
+        $conditions[] = 'EXISTS (
+            SELECT 1 FROM posts p
+            WHERE p.waybill_no = freight_logs.track_no
+              AND p.deleted_at IS NULL
+              AND p.author_id = :only_user_id
+        )';
+        $params['only_user_id'] = $onlyUserId;
     }
 
     return [$conditions ? ' WHERE ' . implode(' AND ', $conditions) : '', $params];
 }
 
-function list_freight_logs(string $startDate = '', string $endDate = '', string $trackNo = '', int $limit = 200): array
+function list_freight_logs(string $startDate = '', string $endDate = '', string $trackNo = '', int $limit = 200, ?int $onlyUserId = null): array
 {
-    [$where, $params] = freight_query_parts($startDate, $endDate, $trackNo);
+    [$where, $params] = freight_query_parts($startDate, $endDate, $trackNo, $onlyUserId);
 
     $sql = 'SELECT * FROM freight_logs' . $where . ' ORDER BY created_at DESC, id DESC';
     if ($limit > 0) {
@@ -697,9 +727,9 @@ function list_freight_logs(string $startDate = '', string $endDate = '', string 
 /**
  * @return array{count: int, fee: float}
  */
-function freight_stats(string $startDate = '', string $endDate = '', string $trackNo = ''): array
+function freight_stats(string $startDate = '', string $endDate = '', string $trackNo = '', ?int $onlyUserId = null): array
 {
-    [$where, $params] = freight_query_parts($startDate, $endDate, $trackNo);
+    [$where, $params] = freight_query_parts($startDate, $endDate, $trackNo, $onlyUserId);
 
     $stmt = db()->prepare('SELECT COUNT(*) AS total_count, COALESCE(SUM(fee), 0) AS total_fee FROM freight_logs' . $where);
     $stmt->execute($params);
